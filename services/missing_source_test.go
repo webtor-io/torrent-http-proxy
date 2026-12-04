@@ -114,3 +114,42 @@ func TestMissingSourcesLeaveNoGoroutines(t *testing.T) {
 		t.Fatalf("%d goroutines after the TTL, %d before", n, before)
 	}
 }
+
+// An edge picked by the ID's class is a source like the seeder: its 404 to
+// nginx-vod's mod-less read is kept, and the viewer's segment of that file
+// gets 404 from thp, whichever form, /link/<id>/ or /<id>/, each request
+// used. The read's X-Source-Url is the bare ID's. The harness is set up as
+// in TestMissingSourceAnswered404.
+func TestMissingSourceOfASourceEdge(t *testing.T) {
+	var hits atomic.Int32
+	var sourceURL atomic.Value
+	h := newThrottleHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		sourceURL.Store(r.Header.Get("X-Source-Url"))
+		http.NotFound(w, r)
+	})
+	withVodEdge(t, h)
+	(*h.web.parser.configs)["link-seeder"] = &ServiceConfig{Name: "link-seeder", EndpointsProvider: Environment, IDPrefix: linkTestPrefix}
+	t.Setenv("LINK_SEEDER_SERVICE_HOST", os.Getenv("THP_THROTTLE_TEST_SERVICE_HOST"))
+	t.Setenv("LINK_SEEDER_SERVICE_PORT", os.Getenv("THP_THROTTLE_TEST_SERVICE_PORT"))
+	req := func(external bool, ns, suffix string) *http.Request {
+		r := h.request(t, tierClaims("t-missing", "s-link", "2M"), external, "")
+		r.URL.Path = strings.Replace(r.URL.Path, "/"+harnessHash+"/", ns+"/"+linkTestID+"/", 1) + suffix
+		return r
+	}
+
+	rec := httptest.NewRecorder()
+	h.serve(t, rec, req(false, "/link", ""))
+	if rec.Code != http.StatusNotFound || hits.Load() != 1 {
+		t.Fatalf("nginx-vod's read: %d, %d upstream requests; want 404 and 1", rec.Code, hits.Load())
+	}
+	if got, _ := sourceURL.Load().(string); !strings.HasPrefix(got, "http://thp.test/"+linkTestID+"/Sintel/Sintel.mkv?") {
+		t.Errorf("X-Source-Url %q, want the bare ID's", got)
+	}
+
+	rec = httptest.NewRecorder()
+	h.serve(t, rec, req(true, "", "~vod/hls/0a/s-1-v1-a1.ts"))
+	if rec.Code != http.StatusNotFound || hits.Load() != 1 {
+		t.Errorf("segment after link-seeder's 404: %d, %d upstream requests; want 404 and 1", rec.Code, hits.Load())
+	}
+}

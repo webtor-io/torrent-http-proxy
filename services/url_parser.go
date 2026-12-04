@@ -163,15 +163,30 @@ func (s *URLParser) Parse(url *url.URL) (*Source, error) {
 		return nil, errors.New("Empty url")
 	}
 	p := strings.SplitN(urlPath[1:], "/", 2)
-	hash := p[0]
-	if hash == "" {
+	if p[0] == "" {
 		return nil, errors.New("Empty hash")
 	}
-	sourceType := "default"
-	for _, v := range s.configs.GetMods() {
-		if hash == v {
-			sourceType = v
-			break
+	// /link/, /torrent/ and /upload/ name the ID that follows; the ID's class,
+	// not the namespace, picks the edge, so both forms are one Source.
+	ns := len(p) == 2 && (p[0] == "link" || p[0] == "torrent" || p[0] == "upload")
+	if ns {
+		p = strings.SplitN(p[1], "/", 2)
+	}
+	hash := p[0]
+	lower := strings.ToLower(hash)
+	if ns && !(isInfoHash(hash) && hash == lower) {
+		return nil, errors.Errorf("Wrong hash=%s", hash)
+	}
+	sourceType := s.configs.SourceFor(lower)
+	if sourceType != "default" && hash != lower {
+		return nil, errors.Errorf("Wrong hash=%s", hash)
+	}
+	if sourceType == "default" {
+		for _, v := range s.configs.GetMods() {
+			if hash == v {
+				sourceType = v
+				break
+			}
 		}
 	}
 	sourceName := s.configs.GetMod(sourceType).Name

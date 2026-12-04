@@ -432,23 +432,26 @@ func TestRetryUnansweredResetThenBusyNotBackToTheResettingPod(t *testing.T) {
 	}
 }
 
-// On the seeder's edge an unanswered attempt is retried only when it failed
-// within retryUnansweredWithin of being sent: one that took longer is the
-// seeder's stall guard, not a pod being replaced, and the client gets its
-// error. Another edge (nginx-vod drains for 75 s) is retried either way.
+// On a source edge (the seeder's, or one with idPrefix) an unanswered
+// attempt is retried only when it failed within retryUnansweredWithin of
+// being sent: one that took longer is the seeder's stall guard, not a pod
+// being replaced, and the client gets its error. Another edge (nginx-vod
+// drains for 75 s) is retried either way.
 func TestRetryUnansweredOnlyAFastFailure(t *testing.T) {
 	defer func(d time.Duration) { retryUnansweredWithin = d }(retryUnansweredWithin)
 	retryUnansweredWithin = 300 * time.Millisecond
 	for _, c := range []struct {
 		name    string
 		edge    string
+		source  bool // the edge is a source picked by idPrefix, not a mod
 		after   time.Duration
 		outcome string
 		wantB   int32
 	}{
-		{"failed at once", "", 0, "success", 1},
-		{"failed after the threshold", "", 500 * time.Millisecond, "slow", 0},
-		{"another edge, failed after the threshold", "vod", 500 * time.Millisecond, "success", 1},
+		{"failed at once", "", false, 0, "success", 1},
+		{"failed after the threshold", "", false, 500 * time.Millisecond, "slow", 0},
+		{"another edge, failed after the threshold", "vod", false, 500 * time.Millisecond, "success", 1},
+		{"a source edge by class, failed after the threshold", "link-seeder", true, 500 * time.Millisecond, "slow", 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			g := newRetryRig(t, []string{podA, podB})
@@ -462,8 +465,14 @@ func TestRetryUnansweredOnlyAFastFailure(t *testing.T) {
 			g.serve(podB, seederHandler(b, false, nil))
 			src := &Source{Type: "default", InfoHash: retryHash}
 			if c.edge != "" {
-				g.cfg[c.edge] = g.cfg["default"]
-				src.Mod = &Mod{Type: c.edge}
+				cfg := *g.cfg["default"]
+				if c.source {
+					cfg.IDPrefix = linkTestPrefix
+					src.Type = c.edge
+				} else {
+					src.Mod = &Mod{Type: c.edge}
+				}
+				g.cfg[c.edge] = &cfg
 			}
 			before := unanswered(t)
 			resp, err := g.roundTripSrc(podARequest(t, context.Background(), http.MethodGet, nil), 0, src)
