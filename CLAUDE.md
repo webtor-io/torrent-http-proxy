@@ -97,6 +97,16 @@ hls:
 
 Distribution strategies: `Hash` (by info-hash) and `NodeHash` (by node then hash).
 
+**`idPrefix`** (12 lower-case hex digits) makes an edge the source of the ID class that prefix starts: `ServicesConfig.SourceFor(id)` returns its key for a 40-hex lower-case ID under the prefix, `default` for anything else (a prefix alone, 39 hex, upper case). Such an edge is no mod and no first segment (`GetMods` skips it). Loading refuses the config, so `run()` returns the error and `main` logs it FATAL, when: there is no `default`; a key is `link`, `torrent` or `upload` (path namespaces); `default` has an `idPrefix`; an `idPrefix` is not 12 lower-case hex; two prefixes overlap. One Info line at start names every source edge, for the operator to check on every pod: `source edges: default → torrent-web-seeder; a71016d62482 → link-seeder` (with no `idPrefix` edge: `source edges: default → torrent-web-seeder`). The edge itself is set by the links plan (prod values, the self-hosted image); an image below this change reads its key as a mod (the YAML decoder ignores unknown fields), so the config with the edge must not meet an older THP:
+
+```yaml
+link-seeder:
+  name: link-seeder
+  distribution: NodeHash
+  preferLocalNode: true
+  idPrefix: a71016d62482
+```
+
 ### URL Structure
 
 URLs follow the pattern: `/{info-hash}/{file-path}~{mod1}/{mod-path}~{mod2}/...`
