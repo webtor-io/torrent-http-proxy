@@ -432,10 +432,11 @@ func TestRetryUnansweredResetThenBusyNotBackToTheResettingPod(t *testing.T) {
 	}
 }
 
-// On the seeder's edge an unanswered attempt is retried only when it failed
-// within retryUnansweredWithin of being sent: one that took longer is the
-// seeder's stall guard, not a pod being replaced, and the client gets its
-// error. Another edge (nginx-vod drains for 75 s) is retried either way.
+// On a source edge (the seeder's, or one with idPrefix) an unanswered
+// attempt is retried only when it failed within retryUnansweredWithin of
+// being sent: one that took longer is the seeder's stall guard, not a pod
+// being replaced, and the client gets its error. Another edge (nginx-vod
+// drains for 75 s) is retried either way.
 func TestRetryUnansweredOnlyAFastFailure(t *testing.T) {
 	defer func(d time.Duration) { retryUnansweredWithin = d }(retryUnansweredWithin)
 	retryUnansweredWithin = 300 * time.Millisecond

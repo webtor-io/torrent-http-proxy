@@ -255,21 +255,22 @@ func (t *retryTransport) try(r *http.Request, rc *RetryContext) (*http.Response,
 // the pause body retries take (1 s by default), and picks again: the
 // replacement may have become ready, the host may be back. One attempt: an
 // upstream that is down for good costs the client one dial more, and at
-// most one pause, not a series. On a source edge ("default" or one with idPrefix), only for
-// an attempt that failed within retryUnansweredWithin (60 s) of being
-// sent: a pod being replaced leaves
-// the endpoints, sleeps 10 s in preStop, drains 20 s after SIGTERM and then
-// resets, so a request sent to it up to the removal fails within ~32 s, and
-// later than that only if it had already waited ~28 s for headers. The
-// seeder's stall guard (which the link edge copies; its pod leaves before
-// 60 s: preStop 10 s, grace 45 s) closes a request the same way after 10 min without
-// data; a retry then has the other pod load the torrent and wait up to 10 min
-// more. In the first 23 h 50 of 702 retries got an answer, and the 7 failed
-// ones checked against the seeder's log were all its stall guard. Other
-// edges have no such guard and may drain longer (nginx-vod: preStop 15 s,
-// then 60 s), so there a late reset is still a pod being replaced. It
-// returns the attempt's request and response; err when no attempt was made,
-// the attempt's error when it failed too.
+// most one pause, not a series. On a source edge ("default" or one with
+// idPrefix), only for an attempt that failed within retryUnansweredWithin
+// (60 s) of being sent: a pod being replaced leaves the endpoints, sleeps
+// 10 s in preStop, drains 20 s after SIGTERM and then resets, so a request
+// sent to it up to the removal fails within ~32 s, and later than that
+// only if it had already waited ~28 s for headers. The seeder's stall
+// guard closes a request the same way after 10 min without data; a retry
+// then has the other pod load the torrent and wait up to 10 min more. An
+// idPrefix edge is held to the same rule as a requirement: its pods must
+// be gone within 60 s of leaving the endpoints (the links plan sets
+// preStop 10 s, grace 45 s). In the first 23 h 50 of 702 retries got an
+// answer, and the 7 failed ones checked against the seeder's log were all
+// its stall guard. Other edges have no such guard and may drain longer
+// (nginx-vod: preStop 15 s, then 60 s), so there a late reset is still a
+// pod being replaced. It returns the attempt's request and response; err
+// when no attempt was made, the attempt's error when it failed too.
 func (t *retryTransport) retryUnanswered(req *http.Request, rc *RetryContext, err error, waited time.Duration) (*http.Request, *http.Response, error) {
 	logger := logrus.WithFields(logrus.Fields{
 		"component": "retry",

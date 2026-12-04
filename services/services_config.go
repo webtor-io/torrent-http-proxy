@@ -76,7 +76,9 @@ func (s ServicesConfig) GetDefault() *ServiceConfig {
 }
 
 // SourceFor is the key of the edge that serves id: the one whose IDPrefix
-// starts it, when id is 40 hex digits in lower case; "default" otherwise.
+// starts it, when id is 40 hex digits; "default" otherwise. Only the prefix
+// match is case-sensitive (IDPrefix is lower case), so the caller passes the
+// ID lower-cased, as Parse does.
 func (s ServicesConfig) SourceFor(id string) string {
 	if !isInfoHash(id) {
 		return "default"

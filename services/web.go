@@ -599,9 +599,10 @@ func (s *Web) proxyHTTP(w http.ResponseWriter, r *http.Request, src *Source, log
 	}()
 
 	// Kept for missingSourceTTL, under (caller, session, infohash, path): the
-	// source edge's 404 (the seeder's, or an idPrefix edge's) to an internal caller's mod-less read of a torrent's file,
-	// for a token with a session (a 404 from where the seeder redirected the
-	// read, S3, counts too). Nothing else: not an external 404 (rest-api's
+	// source edge's 404 (the seeder's, or an idPrefix edge's) to an internal
+	// caller's mod-less read of a torrent's file, for a token with a session
+	// (a 404 from where the seeder redirected the read, S3, counts too).
+	// Nothing else: not an external 404 (rest-api's
 	// ?done probe: "not cached"), not an /ext/<url> source's (external-proxy's
 	// 404 can be the remote's passing state). A request of that session to the
 	// service of that name for that file is answered 404 without asking it: it
