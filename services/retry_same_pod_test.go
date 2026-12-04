@@ -433,3 +433,38 @@ func TestIsDialError(t *testing.T) {
 		}
 	}
 }
+
+// A link's stream resumes on its own edge's pods: reconnectFn takes the edge
+// from the source's type (serviceConfig). The seeder's edge here lists podB
+// only, so a resume that read the seeder's config would leave podA.
+func TestRetryResumesOnTheSourceEdgesPod(t *testing.T) {
+	g := newRetryRig(t, []string{podA, podB})
+	const seeder = "thp-test-other-seeder"
+	node := "worker62"
+	if _, err := g.sl.ep.LazyMap.Get(seeder, func() (*corev1.Endpoints, error) {
+		return &corev1.Endpoints{Subsets: []corev1.EndpointSubset{{
+			Ports:     []corev1.EndpointPort{{Name: "http", Port: 8080}},
+			Addresses: []corev1.EndpointAddress{{IP: podB, NodeName: &node}},
+		}}}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	g.cfg["default"].Name = seeder
+	g.cfg["link-seeder"] = &ServiceConfig{Name: retrySvc, EndpointsProvider: Kubernetes, Distribution: Hash, IDPrefix: linkTestPrefix}
+	g.serve(podA, seederHandler(g.pods[podA], false, nil))
+	g.serve(podB, seederHandler(g.pods[podB], false, nil))
+	req, err := http.NewRequest(http.MethodGet, "http://"+podA+":8080/file", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := g.roundTripSrc(req, 0, &Source{Type: "link-seeder", InfoHash: retryHash})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	wantWhole(t, got, err)
+	if a, b := g.hits(); a != 2 || b != 0 {
+		t.Fatalf("requests: podA %d, podB %d; want 2 and 0 (resumed on the link edge's pod)", a, b)
+	}
+}

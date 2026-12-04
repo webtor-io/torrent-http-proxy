@@ -489,8 +489,8 @@ func (s *Web) proxyHTTP(w http.ResponseWriter, r *http.Request, src *Source, log
 			// client still reads it); from here on, what thp records.
 			wi.statusCode = StatusClientClosedRequest
 		}
-		if internal && src.Type == "default" && src.Mod == nil && sessionID != "" && wi.statusCode == http.StatusNotFound {
-			// The seeder has no such file for caller's read: see the check
+		if internal && src.Mod == nil && s.parser.configs.IsSource(src.Type) && sessionID != "" && wi.statusCode == http.StatusNotFound {
+			// The source edge has no such file for caller's read: see the check
 			// after this defer.
 			_, _ = s.missing.Get(missingKey(caller, sessionID, src), func() (bool, error) { return true, nil })
 		}
@@ -599,7 +599,7 @@ func (s *Web) proxyHTTP(w http.ResponseWriter, r *http.Request, src *Source, log
 	}()
 
 	// Kept for missingSourceTTL, under (caller, session, infohash, path): the
-	// seeder's 404 to an internal caller's mod-less read of a torrent's file,
+	// source edge's 404 (the seeder's, or an idPrefix edge's) to an internal caller's mod-less read of a torrent's file,
 	// for a token with a session (a 404 from where the seeder redirected the
 	// read, S3, counts too). Nothing else: not an external 404 (rest-api's
 	// ?done probe: "not cached"), not an /ext/<url> source's (external-proxy's

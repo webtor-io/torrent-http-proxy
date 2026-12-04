@@ -89,6 +89,12 @@ func (s ServicesConfig) SourceFor(id string) string {
 	return "default"
 }
 
+// IsSource reports whether the edge serves torrent content itself: the
+// seeder's ("default") or one picked by an ID class (IDPrefix).
+func (s ServicesConfig) IsSource(edgeType string) bool {
+	return edgeType == "default" || (s[edgeType] != nil && s[edgeType].IDPrefix != "")
+}
+
 func isLowerHex12(p string) bool {
 	if len(p) != 12 {
 		return false

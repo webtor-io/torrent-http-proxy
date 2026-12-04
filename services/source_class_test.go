@@ -229,3 +229,12 @@ func TestParseLegacyAsBefore(t *testing.T) {
 		}
 	}
 }
+
+func TestServicesConfigIsSource(t *testing.T) {
+	cfg := classConfig()
+	for typ, want := range map[string]bool{"default": true, "link-seeder": true, "hls": false, "ext": false, "nope": false} {
+		if got := cfg.IsSource(typ); got != want {
+			t.Errorf("IsSource(%q) = %v, want %v", typ, got, want)
+		}
+	}
+}

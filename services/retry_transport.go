@@ -28,7 +28,7 @@ var (
 	}, []string{"outcome", "same_pod"})
 	promRetryUnanswered = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "webtor_http_proxy_retry_unanswered_total",
-		Help: "GET/HEAD requests the upstream did not answer at all, by what their one retry met: success (a response, any status), failure (no response either), no_pod (no pod to retry on), client_gone (the client left first); slow: not retried, a seeder attempt failed after over 60 s",
+		Help: "GET/HEAD requests the upstream did not answer at all, by what their one retry met: success (a response, any status), failure (no response either), no_pod (no pod to retry on), client_gone (the client left first); slow: not retried, an attempt on a source edge failed after over 60 s",
 	}, []string{"outcome"})
 )
 
@@ -255,13 +255,14 @@ func (t *retryTransport) try(r *http.Request, rc *RetryContext) (*http.Response,
 // the pause body retries take (1 s by default), and picks again: the
 // replacement may have become ready, the host may be back. One attempt: an
 // upstream that is down for good costs the client one dial more, and at
-// most one pause, not a series. On the seeder's edge ("default"), only for
+// most one pause, not a series. On a source edge ("default" or one with idPrefix), only for
 // an attempt that failed within retryUnansweredWithin (60 s) of being
 // sent: a pod being replaced leaves
 // the endpoints, sleeps 10 s in preStop, drains 20 s after SIGTERM and then
 // resets, so a request sent to it up to the removal fails within ~32 s, and
 // later than that only if it had already waited ~28 s for headers. The
-// seeder's stall guard closes a request the same way after 10 min without
+// seeder's stall guard (which the link edge copies; its pod leaves before
+// 60 s: preStop 10 s, grace 45 s) closes a request the same way after 10 min without
 // data; a retry then has the other pod load the torrent and wait up to 10 min
 // more. In the first 23 h 50 of 702 retries got an answer, and the 7 failed
 // ones checked against the seeder's log were all its stall guard. Other
@@ -277,7 +278,7 @@ func (t *retryTransport) retryUnanswered(req *http.Request, rc *RetryContext, er
 		"req_id":    req.Header.Get("X-Request-ID"),
 		"waited":    waited.Round(100 * time.Millisecond).Seconds(),
 	}).WithError(err)
-	if rc.Src.GetEdgeType() == "default" && waited > retryUnansweredWithin {
+	if rc.Cfg.IsSource(rc.Src.GetEdgeType()) && waited > retryUnansweredWithin {
 		logger.Info("upstream did not answer, too slow to retry")
 		promRetryUnanswered.WithLabelValues("slow").Inc()
 		return nil, nil, err
