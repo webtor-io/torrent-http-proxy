@@ -1,8 +1,10 @@
 package services
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -126,5 +128,104 @@ func TestServicesConfigRefused(t *testing.T) {
 				t.Errorf("got %v, want an error with %q", err, c.want)
 			}
 		})
+	}
+}
+
+// classConfig is the edges Parse decides between, the link edge included.
+func classConfig() *ServicesConfig {
+	return &ServicesConfig{
+		"default":     {Name: "torrent-web-seeder"},
+		"hls":         {Name: "content-transcoder"},
+		"vtt":         {Name: "srt2vtt"},
+		"ext":         {Name: "external-proxy"},
+		"link-seeder": {Name: "link-seeder", IDPrefix: linkTestPrefix},
+	}
+}
+
+func parseRaw(t *testing.T, cfg *ServicesConfig, raw string) (*Source, error) {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewURLParser(cfg).Parse(u)
+}
+
+// /link/, /torrent/ and /upload/ before an ID are synonyms of the bare ID:
+// the same Source, so the same X-Source-Url, X-Info-Hash and X-Full-Path
+// (web.go:652-667). The ID's class picks the edge, not the namespace.
+func TestParseNamespacesAreSynonyms(t *testing.T) {
+	for _, c := range []struct{ ns, legacy, id, typ, path string }{
+		{"/torrent/" + harnessHash + "/a.mkv~hls/index.m3u8", "/" + harnessHash + "/a.mkv~hls/index.m3u8", harnessHash, "default", "/a.mkv"},
+		{"/link/" + harnessHash + "/a.mkv", "/" + harnessHash + "/a.mkv", harnessHash, "default", "/a.mkv"},
+		{"/link/" + linkTestID + "/b.mp4?token=T&api-key=k", "/" + linkTestID + "/b.mp4?token=T&api-key=k", linkTestID, "link-seeder", "/b.mp4"},
+		{"/link/" + linkTestID, "/" + linkTestID, linkTestID, "link-seeder", "/"},
+		{"/upload/" + uploadKind0 + "/f", "/" + uploadKind0 + "/f", uploadKind0, "default", "/f"},
+	} {
+		want, err := parseRaw(t, classConfig(), c.legacy)
+		if err != nil {
+			t.Fatalf("%s: %v", c.legacy, err)
+		}
+		if want.Type != c.typ || want.Name != (*classConfig())[c.typ].Name || want.InfoHash != c.id || want.Path != c.path {
+			t.Errorf("%s: %+v, want type %s, info hash %s, path %s", c.legacy, want, c.typ, c.id, c.path)
+		}
+		got, err := parseRaw(t, classConfig(), c.ns)
+		if err != nil {
+			t.Errorf("%s: %v", c.ns, err)
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s:\n got %+v\nwant %+v", c.ns, got, want)
+		}
+	}
+}
+
+// Under a namespace only a 40-hex lower-case ID; a class ID is lower case in
+// either form; a source edge's key is no first segment. Each is the client's
+// 400 "Wrong hash", as /link is today.
+func TestParseRefusesAnythingButAnIDUnderANamespace(t *testing.T) {
+	for _, raw := range []string{
+		"/link", "/link/", "/link//f", "/link/abcde12345/x", "/link/ext/x",
+		"/link/" + strings.ToUpper(linkTestID) + "/f",
+		"/torrent/" + strings.ToUpper(harnessHash) + "/f",
+		"/upload/" + uploadKind0[:39] + "/f",
+		"/" + strings.ToUpper(linkTestID) + "/f",
+		"/link-seeder/" + linkTestID + "/f",
+	} {
+		if src, err := parseRaw(t, classConfig(), raw); err == nil || !strings.Contains(err.Error(), "Wrong hash") {
+			t.Errorf("%s: got %+v, %v; want Wrong hash", raw, src, err)
+		}
+	}
+}
+
+// Everything without a namespace and a class ID parses as before.
+func TestParseLegacyAsBefore(t *testing.T) {
+	noEdge := classConfig()
+	delete(*noEdge, "link-seeder")
+	for _, c := range []struct {
+		name                    string
+		cfg                     *ServicesConfig
+		raw, typ, id, path, mod string
+	}{
+		{"upper-case torrent hash", classConfig(), "/" + strings.ToUpper(harnessHash) + "/a.mkv", "default", strings.ToUpper(harnessHash), "/a.mkv", ""},
+		{"class prefix without an ID", classConfig(), "/" + linkTestPrefix + "/f", "default", linkTestPrefix, "/f", ""},
+		{"class ID, no edge for it", noEdge, "/" + linkTestID + "/b.mp4", "default", linkTestID, "/b.mp4", ""},
+		{"/ext/ first segment", classConfig(), "/ext/remote/a.srt", "ext", "ext", "/remote/a.srt", ""},
+		{"/vtt/ first segment", classConfig(), "/vtt/" + harnessHash + "/a.srt", "vtt", "vtt", "/" + harnessHash + "/a.srt", ""},
+		{"a source edge's key is a file name", classConfig(), "/" + harnessHash + "/a.mkv~link-seeder", "default", harnessHash, "/a.mkv~link-seeder", ""},
+		{"a mod on a link", classConfig(), "/" + linkTestID + "/b.mp4~hls/index.m3u8", "link-seeder", linkTestID, "/b.mp4", "hls"},
+	} {
+		src, err := parseRaw(t, c.cfg, c.raw)
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		mod := ""
+		if src.Mod != nil {
+			mod = src.Mod.Type
+		}
+		if src.Type != c.typ || src.InfoHash != c.id || src.Path != c.path || mod != c.mod {
+			t.Errorf("%s: %+v (mod %q), want type %s, info hash %s, path %s, mod %q", c.name, src, mod, c.typ, c.id, c.path, c.mod)
+		}
 	}
 }

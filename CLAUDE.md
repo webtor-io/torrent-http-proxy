@@ -113,6 +113,8 @@ URLs follow the pattern: `/{info-hash}/{file-path}~{mod1}/{mod-path}~{mod2}/...`
 
 The `~` delimiter triggers service chaining — each modification maps to a different backend service via the YAML config.
 
+`/link/`, `/torrent/` and `/upload/` before an ID are synonyms of `/<id>/`. Under them only 40 lower-case hex is accepted, anything else is a 400 `Wrong hash`. The edge is picked by the ID's class (`SourceFor`), not by the namespace: `/link/<torrent>` is a torrent. The headers to the links are built from `InfoHash` and `Path`; the namespace does not reach them.
+
 ### Caching Pattern
 
 The project uses `github.com/webtor-io/lazymap` extensively for TTL-based lazy-loading caches (service locations, HTTP proxies, K8s endpoints, buckets). This is the primary caching abstraction throughout the codebase.
