@@ -104,7 +104,7 @@ func TestMissingSourcesLeaveNoGoroutines(t *testing.T) {
 	m := newMissingSources(ttl)
 	before := runtime.NumGoroutine()
 	for i := 0; i < 2000; i++ {
-		_, _ = m.Get(strconv.Itoa(i), func() (bool, error) { return true, nil })
+		_, _ = m.Get(strconv.Itoa(i), func() (keptRefusal, error) { return keptRefusal{status: http.StatusNotFound}, nil })
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for runtime.NumGoroutine() > before+50 && time.Now().Before(deadline) {

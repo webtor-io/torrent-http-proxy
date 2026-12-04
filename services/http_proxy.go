@@ -184,6 +184,37 @@ func delCORSHeaders(header http.Header) {
 	}
 }
 
+// linkHeaders are what link-seeder sends with a refusal: its class and when
+// to try again (every 424; the seeder's busy 503 and the limiter's 429 carry
+// Retry-After too).
+var linkHeaders = []string{"X-Link-Error", "Retry-After"}
+
+// exposeLinkHeaders lets a page on another origin read X-Link-Error and
+// Retry-After where a response carries either: thp answers
+// Access-Control-Allow-Origin: *, and without this a page's script sees
+// neither (web-ui's player reads them through hls.js networkDetails). An
+// upstream's own Access-Control-Expose-Headers is kept: the names it lacks are
+// added to it.
+func exposeLinkHeaders(h http.Header) {
+	if h.Get("X-Link-Error") == "" && h.Get("Retry-After") == "" {
+		return
+	}
+	exposed := strings.Join(h.Values("Access-Control-Expose-Headers"), ", ")
+	listed := map[string]bool{}
+	for _, name := range strings.Split(exposed, ",") {
+		listed[http.CanonicalHeaderKey(strings.TrimSpace(name))] = true
+	}
+	for _, name := range linkHeaders {
+		if !listed[name] {
+			if exposed != "" {
+				exposed += ", "
+			}
+			exposed += name
+		}
+	}
+	h.Set("Access-Control-Expose-Headers", exposed)
+}
+
 // StatusClientClosedRequest is nginx's 499: the client closed its connection
 // before the response began. thp records it (metrics, closing log line) so
 // that a client that left is not counted as an upstream failure; it never

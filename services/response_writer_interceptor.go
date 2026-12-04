@@ -39,8 +39,11 @@ func NewResponseWrtierInterceptor(w http.ResponseWriter) *ResponseWriterIntercep
 	}
 }
 
+// WriteHeader is the one point every response of proxyHTTP passes (proxied,
+// a kept refusal, the limiter's 429): exposeLinkHeaders here, not in each.
 func (w *ResponseWriterInterceptor) WriteHeader(statusCode int) {
 	w.statusCode = statusCode
+	exposeLinkHeaders(w.Header())
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 func (w *ResponseWriterInterceptor) GroupedStatusCode() int {
