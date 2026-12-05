@@ -86,7 +86,7 @@ func TestKeptLinkRefusal(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			h.serve(t, rec, req(c.name, false, "/link/"+linkTestID+"/Sintel/Sintel.mkv"))
+			h.serve(t, rec, req(c.name, false, "/link/"+linkTestID+"/Movie/Movie.mkv"))
 			if rec.Code != c.read {
 				t.Errorf("read: %d, want %d", rec.Code, c.read)
 			}
@@ -96,7 +96,7 @@ func TestKeptLinkRefusal(t *testing.T) {
 
 			before := hits.Load()
 			rec = httptest.NewRecorder()
-			h.web.newMux().ServeHTTP(rec, req(c.name, true, "/"+linkTestID+"/Sintel/Sintel.mkv~vod/hls/0a/s-1-v1-a1.ts"))
+			h.web.newMux().ServeHTTP(rec, req(c.name, true, "/"+linkTestID+"/Movie/Movie.mkv~vod/hls/0a/s-1-v1-a1.ts"))
 			if rec.Code != c.view {
 				t.Errorf("viewer: %d, want %d", rec.Code, c.view)
 			}
@@ -118,7 +118,7 @@ func TestKeptLinkRefusal(t *testing.T) {
 			if c.viewHits != 0 {
 				return
 			}
-			nav := req(c.name, true, "/"+linkTestID+"/Sintel/Sintel.mkv~vod/hls/0a/s-1-v1-a1.ts")
+			nav := req(c.name, true, "/"+linkTestID+"/Movie/Movie.mkv~vod/hls/0a/s-1-v1-a1.ts")
 			nav.Header.Set("Sec-Fetch-Dest", "document")
 			rec = httptest.NewRecorder()
 			h.web.newMux().ServeHTTP(rec, nav)
