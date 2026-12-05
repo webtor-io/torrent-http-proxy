@@ -508,3 +508,24 @@ func TestGateUploadIgnoresRestAPIOutage(t *testing.T) {
 		t.Errorf("rest-api asked %d times, want 1: the torrent only", n)
 	}
 }
+
+// TestGateLinkDoorPublic: rest-api answers 403 link_door for a link whose
+// source host is closed. A link is never private and link-seeder answers that
+// denial itself (424 off), so an ID of the links class is public; a torrent
+// with the same answer stays a lookup_error 403, as a ban.
+func TestGateLinkDoorPublic(t *testing.T) {
+	f := newFakeRestAPI(t, restAnswer(403, `{"error":"…","code":"link_door"}`))
+	for _, c := range []struct {
+		name, id string
+		want     gateVerdict
+	}{
+		{"link", linkTestID, gateVerdict{outcome: gatePublic}},
+		{"torrent", harnessHash, gateVerdict{gateLookupError, "rest-api 403", http.StatusForbidden}},
+	} {
+		before := gateCounts(t)
+		if v := newPrivateGate(f.URL, time.Second, time.Minute).check(jwt.MapClaims{}, &Source{InfoHash: c.id}); v != c.want {
+			t.Errorf("%s: %+v, want %+v", c.name, v, c.want)
+		}
+		checkCounted(t, before, c.want.outcome)
+	}
+}

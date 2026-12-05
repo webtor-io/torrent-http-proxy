@@ -24,6 +24,9 @@ const (
 	privateLookupErrorTTL = 30 * time.Second
 )
 
+// linkClassPrefix starts the IDs of the links class (link-seeder's idPrefix).
+const linkClassPrefix = "a71016d62482"
+
 const (
 	restAPIHostFlag = "rest-api-host"
 	restAPIPortFlag = "rest-api-port"
@@ -177,7 +180,9 @@ func (g *PrivateGate) isPrivate(h string) (bool, error) {
 // private_torrent (refused without a bound token) or private_unavailable (the
 // store has no key or S3 for private records) is private. Anything else is an
 // error, never "public": a 403 without those codes is a ban or the stoplist, a
-// 200 without the field is an old rest-api.
+// 200 without the field is an old rest-api. One exception: a 403 link_door
+// (the link's source host is closed) on an ID of the links class is public,
+// since a link is never private and link-seeder answers the denial (424 off).
 func (g *PrivateGate) lookup(h string) (bool, error) {
 	res, err := g.client.Get(g.url + "/resource/" + h)
 	if err != nil {
@@ -201,6 +206,8 @@ func (g *PrivateGate) lookup(h string) (bool, error) {
 		return *body.Private, nil
 	case s == http.StatusForbidden && (body.Code == "private_torrent" || body.Code == "private_unavailable"):
 		return true, nil
+	case s == http.StatusForbidden && body.Code == "link_door" && strings.HasPrefix(h, linkClassPrefix):
+		return false, nil
 	case s == http.StatusForbidden, s == http.StatusNotFound:
 		return false, &lookupError{s, fmt.Sprintf("rest-api %d", s)}
 	default:
