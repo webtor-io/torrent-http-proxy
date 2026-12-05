@@ -50,9 +50,10 @@ type Web struct {
 	// everyone else by the connection's peer: only the rest is limited and
 	// accounted to the viewer. nil knows none: everything is external.
 	callers *InternalCallers
-	// missing holds the sources a service of ours was just told by the
-	// seeder are not there, per session: see missingKey.
-	missing *lazymap.LazyMap[bool]
+	// missing holds the sources a service of ours was just told by a source
+	// edge are not there (404) or cannot be read now (424), per session: see
+	// missingKey.
+	missing *lazymap.LazyMap[keptRefusal]
 	// gate passes a private torrent's requests only on a token bound to its
 	// hash with a uid. nil is off: REST_API_SERVICE_HOST is not set.
 	gate *PrivateGate
@@ -177,17 +178,31 @@ func NewWeb(c *cli.Context, parser *URLParser, r *Resolver, pr *HTTPProxy, claim
 }
 
 // missingSourceTTL is how long a session's request to a service is answered
-// 404 after that service's own read of the source was. A file the torrent
-// does not have stays missing; the TTL bounds the map, and a 404 that was
-// passing: torrent-store's NotFound for a hash it missed 10 times in a minute,
-// or a 404 from S3 behind the seeder's redirect. hls.js does not retry a 4xx
-// as it does a 502, so such a 404 holds for the whole TTL; 15 s still cuts a
-// downloader's loop (0.84 req/s on 2026-10-19) to one read per TTL.
+// 404 (or 424) after that service's own read of the source was. A file the
+// torrent does not have stays missing; the TTL bounds the map, and a 404 that
+// was passing: torrent-store's NotFound for a hash it missed 10 times in a
+// minute, or a 404 from S3 behind the seeder's redirect. A link's 424 is
+// passing by nature (its source did not answer, or answered busy). hls.js does
+// not retry a 4xx as it does a 502, so such a refusal holds for the whole TTL;
+// 15 s still cuts a downloader's loop (0.84 req/s on 2026-10-19) to one read
+// per TTL.
 const missingSourceTTL = 15 * time.Second
 
+// keptRefusal is a source edge's 404 or 424 to a service's read, kept for
+// the session (see missingKey) with the two headers link-seeder sends with
+// it, "" when absent.
+type keptRefusal struct {
+	status     int
+	linkError  string // X-Link-Error
+	retryAfter string // Retry-After
+}
+
+// errNotKept: the kept refusal expired between Status and Get.
+var errNotKept = errors.New("not kept")
+
 // No Capacity: the TTL alone bounds the map.
-func newMissingSources(ttl time.Duration) *lazymap.LazyMap[bool] {
-	return lazymap.New[bool](&lazymap.Config{Expire: ttl})
+func newMissingSources(ttl time.Duration) *lazymap.LazyMap[keptRefusal] {
+	return lazymap.New[keptRefusal](&lazymap.Config{Expire: ttl})
 }
 
 // missingKey names the source src as the service svc read it for a session.
@@ -329,7 +344,7 @@ func (s *Web) proxyHTTP(w http.ResponseWriter, r *http.Request, src *Source, log
 	// Taken here, before anything derives r's context: errorHandler tells a
 	// client that left from thp's own cancellations by this one.
 	outcome := &proxyOutcome{client: r.Context()}
-	// Set when the request is answered from a kept 404 (see s.missing).
+	// Set when the request is answered from a kept 404 or 424 (see s.missing).
 	missingSource := false
 	apiKey := r.URL.Query().Get("api-key")
 	claims, err := s.claims.Get(r.URL.Query().Get("token"), apiKey)
@@ -489,10 +504,11 @@ func (s *Web) proxyHTTP(w http.ResponseWriter, r *http.Request, src *Source, log
 			// client still reads it); from here on, what thp records.
 			wi.statusCode = StatusClientClosedRequest
 		}
-		if internal && src.Mod == nil && s.parser.configs.IsSource(src.Type) && sessionID != "" && wi.statusCode == http.StatusNotFound {
-			// The source edge has no such file for caller's read: see the check
-			// after this defer.
-			_, _ = s.missing.Get(missingKey(caller, sessionID, src), func() (bool, error) { return true, nil })
+		if internal && src.Mod == nil && s.parser.configs.IsSource(src.Type) && sessionID != "" && (wi.statusCode == http.StatusNotFound || wi.statusCode == http.StatusFailedDependency) {
+			// The source edge has no such file for caller's read, or cannot
+			// read it now: see the check after this defer.
+			kr := keptRefusal{wi.statusCode, wi.Header().Get("X-Link-Error"), wi.Header().Get("Retry-After")}
+			_, _ = s.missing.Get(missingKey(caller, sessionID, src), func() (keptRefusal, error) { return kr, nil })
 		}
 		duration := time.Since(wi.start)
 		blocked := wi.Blocked()
@@ -552,7 +568,8 @@ func (s *Web) proxyHTTP(w http.ResponseWriter, r *http.Request, src *Source, log
 			fields["caller"] = caller
 		}
 		if missingSource {
-			// thp answered from a kept 404; the edge never saw the request.
+			// thp answered from a kept 404 or 424; the edge never saw the
+			// request.
 			fields["missing_source"] = true
 		}
 		if gateOutcome == gateAllowed {
@@ -616,11 +633,30 @@ func (s *Web) proxyHTTP(w http.ResponseWriter, r *http.Request, src *Source, log
 	// the viewer's request goes to the node's own nginx-vod (preferLocalNode)
 	// and its reads come back to the node's thp (the Service's
 	// internalTrafficPolicy Local). Where they do not, nothing is found here
-	// and the request goes on as it did.
-	if st, _ := s.missing.Status(missingKey(src.GetEdgeName(), sessionID, src)); st == lazymap.Done {
-		missingSource = true
-		writeRefusal(w, r, http.StatusNotFound, pageNotFound)
-		return
+	// and the request goes on as it did. A source edge's 424 (link-seeder: the
+	// source did not answer, or answered busy) is kept the same way, and so is
+	// what link-seeder sends with a refusal, X-Link-Error and Retry-After:
+	// the viewer's player reads them (exposeLinkHeaders) and shows the link's
+	// card instead of retrying nginx-vod's 502 for ~19 min (url-import facts
+	// 80, variant B). The seeder sends neither: its 404 is answered as before.
+	key := missingKey(src.GetEdgeName(), sessionID, src)
+	if st, _ := s.missing.Status(key); st == lazymap.Done {
+		// Expired since Status: errNotKept, and the request goes on.
+		if kr, err := s.missing.Get(key, func() (keptRefusal, error) { return keptRefusal{}, errNotKept }); err == nil {
+			missingSource = true
+			if kr.linkError != "" {
+				w.Header().Set("X-Link-Error", kr.linkError)
+			}
+			if kr.retryAfter != "" {
+				w.Header().Set("Retry-After", kr.retryAfter)
+			}
+			page := pageNotFound
+			if kr.status == http.StatusFailedDependency {
+				page = pageTemporary
+			}
+			writeRefusal(w, r, kr.status, page)
+			return
+		}
 	}
 
 	// The verified token's role, "" when it has none ("nobody" above is a
