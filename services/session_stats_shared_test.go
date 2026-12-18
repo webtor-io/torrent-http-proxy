@@ -1,0 +1,580 @@
+package services
+
+import (
+	"flag"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+	"github.com/urfave/cli"
+	cs "github.com/webtor-io/common-services"
+)
+
+// sharedPod is one thp pod's SessionStats on a fake clock, with its own
+// client to the Redis every pod shares. Its syncer does not run: tests
+// publish and fetch by hand.
+func sharedPod(t *testing.T, addr, self string) (*SessionStats, *fakeClock) {
+	t.Helper()
+	s, clk := newTestSessionStats(t)
+	rc := redis.NewClient(&redis.Options{Addr: addr})
+	t.Cleanup(func() { _ = rc.Close() })
+	s.shared = newSharedStats(rc, self)
+	return s, clk
+}
+
+// twoPods is pods A and B on one Redis and a stream of B's on k.
+type twoPods struct {
+	mr     *miniredis.Miniredis
+	a, b   *SessionStats
+	ca, cb *fakeClock
+	rd     *statsReader
+}
+
+func newTwoPods(t *testing.T, k sessionStatsKey) *twoPods {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	a, ca := sharedPod(t, mr.Addr(), "pod-a")
+	b, cb := sharedPod(t, mr.Addr(), "pod-b")
+	rd := b.newStatsReader(k)
+	t.Cleanup(rd.close)
+	return &twoPods{mr: mr, a: a, b: b, ca: ca, cb: cb, rd: rd}
+}
+
+// sync is one second of both pods: clocks, publishes, B's fetch.
+func (p *twoPods) sync() {
+	p.ca.Advance(time.Second)
+	p.cb.Advance(time.Second)
+	p.a.publish()
+	p.b.publish()
+	p.b.fetch()
+}
+
+// tick is sync and the stream's next event.
+func (p *twoPods) tick() sessionStatsEvent {
+	p.sync()
+	return p.rd.next()
+}
+
+func throttledOf(ev sessionStatsEvent) float64 {
+	if ev.Throttled == nil {
+		return -1
+	}
+	return *ev.Throttled
+}
+
+// A viewer's request served on A is in a stream on B: its bytes, its open
+// request, its end, its rate and its limiter wait. Another session, domain
+// or torrent on B sees none of it.
+func TestSharedStatsOtherPodsTraffic(t *testing.T) {
+	k := statsKey("s1", harnessHash)
+	p := newTwoPods(t, k)
+	others := []*statsReader{
+		p.b.newStatsReader(statsKey("s2", harnessHash)),
+		p.b.newStatsReader(sessionStatsKey{sessionID: "s1", domain: "embed.example", infoHash: harnessHash}),
+		p.b.newStatsReader(statsKey("s1", strings.Repeat("a", 40))),
+	}
+	e := p.a.acquire(k, "5M", true)
+	p.a.publish()
+	p.b.fetch()
+	// One snapshot of A: nothing to compare it with yet.
+	if ev := p.rd.next(); ev.Conns != 0 || ev.Active || ev.Rate != "" {
+		t.Errorf("first event %+v, want A not in it yet", ev)
+	}
+	e.bytes.Add(1000)
+	e.wait.Add(int64(250 * time.Millisecond))
+	ev := p.tick()
+	if ev.BytesPerSec != 1000 || ev.Conns != 1 || !ev.Active || ev.Rate != "5M" || throttledOf(ev) != 0.25 {
+		t.Errorf("event %+v throttled %v, want A's: 1000 B/s, conns 1, active, 5M, throttled 0.25", ev, throttledOf(ev))
+	}
+	p.a.release(e, true)
+	if ev := p.tick(); !ev.Active || ev.Conns != 0 || ev.BytesPerSec != 500 {
+		t.Errorf("event after A's request ended %+v, want active, conns 0, 500 B/s", ev)
+	}
+	if ev := p.tick(); ev.Active {
+		t.Errorf("event after an idle second on A %+v, want inactive", ev)
+	}
+	for _, rd := range others {
+		if ev := rd.next(); ev.BytesPerSec != 0 || ev.Conns != 0 || ev.Active || ev.Rate != "" {
+			t.Errorf("stream on %+v reads %+v, want none of s1's traffic", rd.key, ev)
+		}
+		rd.close()
+	}
+}
+
+// Traffic on both pods adds up; rate is B's own; throttled sums and clamps.
+func TestSharedStatsTrafficOnBothPodsAddsUp(t *testing.T) {
+	k := statsKey("s1", harnessHash)
+	p := newTwoPods(t, k)
+	ea := p.a.acquire(k, "5M", true)
+	eb := p.b.acquire(k, "50M", true)
+	p.a.publish()
+	p.b.fetch()
+	p.rd.next()
+	ea.bytes.Add(1000)
+	ea.wait.Add(int64(250 * time.Millisecond))
+	eb.bytes.Add(3000)
+	eb.wait.Add(int64(500 * time.Millisecond))
+	ev := p.tick()
+	if ev.BytesPerSec != 4000 || ev.Conns != 2 || !ev.Active || ev.Rate != "50M" || throttledOf(ev) != 0.75 {
+		t.Errorf("event %+v throttled %v, want 4000 B/s, conns 2, active, B's 50M, throttled 0.75", ev, throttledOf(ev))
+	}
+	// A at its cap alone, B half the time: 1.5, clamped.
+	ea.wait.Add(int64(1750 * time.Millisecond))
+	eb.wait.Add(int64(500 * time.Millisecond))
+	if ev := p.tick(); throttledOf(ev) != 1 {
+		t.Errorf("throttled %v, want 1", throttledOf(ev))
+	}
+}
+
+// The merge rule, pinned without Redis.
+func TestMergeStatsEvents(t *testing.T) {
+	cases := []struct {
+		name   string
+		local  sessionStatsEvent
+		others []sessionStatsEvent
+		want   sessionStatsEvent
+	}{
+		{"no other pod: as it was",
+			sessionStatsEvent{WindowSec: 5, BytesPerSec: 7, Conns: 1, Active: true, Rate: "5M", Throttled: ptr(0.5)}, nil,
+			sessionStatsEvent{WindowSec: 5, BytesPerSec: 7, Conns: 1, Active: true, Rate: "5M", Throttled: ptr(0.5)}},
+		{"bytes and conns add up",
+			sessionStatsEvent{WindowSec: 5, BytesPerSec: 100, Conns: 1}, []sessionStatsEvent{{BytesPerSec: 50, Conns: 2}, {BytesPerSec: 25}},
+			sessionStatsEvent{WindowSec: 5, BytesPerSec: 175, Conns: 3}},
+		{"active on another pod",
+			sessionStatsEvent{WindowSec: 5}, []sessionStatsEvent{{}, {Active: true}},
+			sessionStatsEvent{WindowSec: 5, Active: true}},
+		{"rate: this pod's first",
+			sessionStatsEvent{WindowSec: 5, Rate: "50M"}, []sessionStatsEvent{{Rate: "5M"}},
+			sessionStatsEvent{WindowSec: 5, Rate: "50M"}},
+		{"rate: else the first other pod's that has one",
+			sessionStatsEvent{WindowSec: 5}, []sessionStatsEvent{{}, {Rate: "5M"}, {Rate: "10M"}},
+			sessionStatsEvent{WindowSec: 5, Rate: "5M"}},
+		{"throttled absent everywhere: absent",
+			sessionStatsEvent{WindowSec: 5}, []sessionStatsEvent{{}, {}},
+			sessionStatsEvent{WindowSec: 5}},
+		{"throttled on another pod only",
+			sessionStatsEvent{WindowSec: 5}, []sessionStatsEvent{{Throttled: ptr(0.25)}},
+			sessionStatsEvent{WindowSec: 5, Throttled: ptr(0.25)}},
+		{"throttled 0 is an answer",
+			sessionStatsEvent{WindowSec: 5}, []sessionStatsEvent{{Throttled: ptr(0)}},
+			sessionStatsEvent{WindowSec: 5, Throttled: ptr(0)}},
+		{"throttled adds up",
+			sessionStatsEvent{WindowSec: 5, Throttled: ptr(0.25)}, []sessionStatsEvent{{Throttled: ptr(0.5)}},
+			sessionStatsEvent{WindowSec: 5, Throttled: ptr(0.75)}},
+		{"throttled clamps to 1",
+			sessionStatsEvent{WindowSec: 5, Throttled: ptr(1)}, []sessionStatsEvent{{Throttled: ptr(0.5)}},
+			sessionStatsEvent{WindowSec: 5, Throttled: ptr(1)}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := mergeStatsEvents(c.local, c.others)
+			gt, wt := throttledOf(got), throttledOf(c.want)
+			got.Throttled, c.want.Throttled = nil, nil
+			if got != c.want || gt != wt {
+				t.Errorf("got %+v throttled %v, want %+v throttled %v", got, gt, c.want, wt)
+			}
+		})
+	}
+}
+
+// B publishes its own entry too; its stream counts it once, from memory.
+func TestSharedStatsOwnFieldCountsOnce(t *testing.T) {
+	k := statsKey("s1", harnessHash)
+	p := newTwoPods(t, k)
+	e := p.b.acquire(k, "5M", false)
+	p.rd.next()
+	for i := 0; i < 4; i++ {
+		e.bytes.Add(1000)
+		if ev := p.tick(); ev.BytesPerSec != 1000 || ev.Conns != 1 {
+			t.Fatalf("tick %d: %+v, want B's own 1000 B/s and conns 1, once", i, ev)
+		}
+	}
+	if fields, _ := p.mr.HKeys(sessionStatsRedisKey(k)); len(fields) != 1 || fields[0] != "pod-b" {
+		t.Errorf("fields %v, want B's own published", fields)
+	}
+}
+
+// A pod that stops publishing (gone, or Redis gone under its publish only)
+// reads as nothing after sessionStatsRemoteMisses reads, not before: a read
+// can miss a publish. A miss repeats no news.
+func TestSharedStatsStaleSnapshot(t *testing.T) {
+	k := statsKey("s1", harnessHash)
+	p := newTwoPods(t, k)
+	e := p.a.acquire(k, "", false)
+	p.a.publish()
+	p.b.fetch()
+	p.rd.next()
+	p.a.release(e, false)
+	if ev := p.tick(); !ev.Active {
+		t.Fatalf("event after A's request ended %+v, want active", ev)
+	}
+	e = p.a.acquire(k, "", false)
+	if ev := p.tick(); ev.Conns != 1 {
+		t.Fatalf("event %+v, want A's open request", ev)
+	}
+	p.a.release(e, false)
+	if ev := p.tick(); !ev.Active || ev.Conns != 0 {
+		t.Fatalf("event %+v, want the end read active", ev)
+	}
+	// A publishes no more. The end is old news.
+	silent := func() sessionStatsEvent {
+		p.cb.Advance(time.Second)
+		p.b.fetch()
+		return p.rd.next()
+	}
+	if ev := silent(); ev.Active {
+		t.Errorf("first read A missed: %+v, want the end not read again", ev)
+	}
+	// Open on A when it went quiet: it says so until the misses run out.
+	p.a.acquire(k, "", false)
+	p.ca.Advance(time.Second)
+	p.a.publish()
+	p.b.fetch()
+	p.rd.next()
+	for i := 1; i < sessionStatsRemoteMisses; i++ {
+		if ev := silent(); ev.Conns != 1 {
+			t.Errorf("miss %d: %+v, want A's last conns still", i, ev)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if ev := silent(); ev.Conns != 0 || ev.Active {
+			t.Errorf("after %d misses: %+v, want A read as nothing", sessionStatsRemoteMisses+i, ev)
+		}
+	}
+	// A stream that opens now finds A's field and never counts it.
+	rd := p.b.newStatsReader(k)
+	defer rd.close()
+	for i := 0; i < 5; i++ {
+		p.cb.Advance(time.Second)
+		p.b.fetch()
+		if ev := rd.next(); ev.Conns != 0 || ev.Active {
+			t.Errorf("new stream, read %d: %+v, want A's left-behind field never counted", i, ev)
+		}
+	}
+}
+
+// A pod quiet past the misses and back: its ring starts afresh, so its
+// speed is over the time since it came back, never averaged over the quiet.
+func TestSharedStatsPodBackAfterQuiet(t *testing.T) {
+	k := statsKey("s1", harnessHash)
+	p := newTwoPods(t, k)
+	e := p.a.acquire(k, "", false)
+	p.a.publish()
+	p.b.fetch()
+	p.rd.next()
+	p.tick()
+	for i := 0; i < sessionStatsRemoteMisses+3; i++ {
+		p.ca.Advance(time.Second)
+		p.cb.Advance(time.Second)
+		p.b.fetch()
+		p.rd.next()
+	}
+	for i := 0; i < 3; i++ {
+		e.bytes.Add(1000)
+		if ev := p.tick(); ev.BytesPerSec != 0 && ev.BytesPerSec != 1000 {
+			t.Errorf("event %d after A came back %+v, want nothing yet or 1000 B/s", i, ev)
+		}
+	}
+}
+
+// The key expires with no pod publishing it: its pods read as nothing at
+// once, misses or not.
+func TestSharedStatsExpiredKey(t *testing.T) {
+	k := statsKey("s1", harnessHash)
+	p := newTwoPods(t, k)
+	p.a.acquire(k, "", false)
+	p.a.publish()
+	p.b.fetch()
+	p.rd.next()
+	if ev := p.tick(); ev.Conns != 1 {
+		t.Fatalf("event %+v, want A's open request", ev)
+	}
+	if ttl := p.mr.TTL(sessionStatsRedisKey(k)); ttl != sessionStatsSharedTTL {
+		t.Errorf("key TTL %v, want %v", ttl, sessionStatsSharedTTL)
+	}
+	p.mr.FastForward(sessionStatsSharedTTL)
+	p.cb.Advance(time.Second)
+	p.b.fetch()
+	if ev := p.rd.next(); ev.Conns != 0 {
+		t.Errorf("event after the key expired %+v, want nothing from A", ev)
+	}
+}
+
+// A's entry is dropped and made anew between two publishes: its totals
+// start over, under another id, and B reads them from zero, not as a fall.
+func TestSharedStatsEntryRemadeOnOtherPod(t *testing.T) {
+	k := statsKey("s1", harnessHash)
+	p := newTwoPods(t, k)
+	e := p.a.acquire(k, "", false)
+	e.bytes.Add(10 << 20)
+	p.a.publish()
+	p.b.fetch()
+	p.rd.next()
+	p.tick()
+	p.a.release(e, false)
+	p.a.idleTTL = -1
+	p.a.sweep()
+	if p.a.lookup(k) != nil {
+		t.Fatal("A's entry not dropped")
+	}
+	e = p.a.acquire(k, "", false)
+	e.bytes.Add(1000)
+	// The ring's two earlier samples read as zeros: 1000 B over 2 s.
+	if ev := p.tick(); ev.BytesPerSec != 500 || !ev.Active {
+		t.Errorf("event after A's entry was made anew %+v, want 500 B/s, active", ev)
+	}
+}
+
+// Redis down: the fetch fails, B's stream answers with B's own traffic on
+// its next tick, and both pods count the failures. Back up, A is back in
+// two ticks.
+func TestSharedStatsRedisDown(t *testing.T) {
+	k := statsKey("s1", harnessHash)
+	p := newTwoPods(t, k)
+	ea := p.a.acquire(k, "", false)
+	eb := p.b.acquire(k, "", false)
+	p.a.publish()
+	p.b.fetch()
+	p.rd.next()
+	add := func() { ea.bytes.Add(1000); eb.bytes.Add(3000) }
+	add()
+	if ev := p.tick(); ev.BytesPerSec != 4000 {
+		t.Fatalf("event %+v, want 4000 B/s from both pods", ev)
+	}
+	readErrs := counterValue(t, promSessionStatsRedisCalls.WithLabelValues("read", "error"))
+	publishErrs := counterValue(t, promSessionStatsRedisCalls.WithLabelValues("publish", "error"))
+	p.mr.Close()
+	add()
+	if ev := p.tick(); ev.BytesPerSec != 3000 || ev.Conns != 1 {
+		t.Errorf("event with Redis down %+v, want B's own 3000 B/s, conns 1", ev)
+	}
+	if counterValue(t, promSessionStatsRedisCalls.WithLabelValues("read", "error")) <= readErrs ||
+		counterValue(t, promSessionStatsRedisCalls.WithLabelValues("publish", "error")) <= publishErrs {
+		t.Error("failed read and publish not counted")
+	}
+	if err := p.mr.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	var ev sessionStatsEvent
+	for i := 0; i < 2; i++ {
+		add()
+		ev = p.tick()
+	}
+	if ev.BytesPerSec != 4000 || ev.Conns != 2 {
+		t.Errorf("second event after Redis came back %+v, want 4000 B/s, conns 2", ev)
+	}
+}
+
+// blackhole is a Redis that accepts connections and never answers; accepted
+// counts them.
+func blackhole(t *testing.T) (addr string, accepted func() int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	return ln.Addr().String(), func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(conns)
+	}
+}
+
+// Redis that hangs, with thp's client options (ContextTimeoutEnabled off, a
+// long ReadTimeout): the fetch hangs, the stream's ticks do not, and once
+// the last good fetch is sessionStatsRemoteMisses ticks old they answer
+// with B's own traffic.
+func TestSharedStatsRedisHangs(t *testing.T) {
+	k := statsKey("s1", harnessHash)
+	p := newTwoPods(t, k)
+	ea := p.a.acquire(k, "", false)
+	eb := p.b.acquire(k, "", false)
+	p.a.publish()
+	p.b.fetch()
+	p.rd.next()
+	ea.bytes.Add(1000)
+	eb.bytes.Add(3000)
+	if ev := p.tick(); ev.BytesPerSec != 4000 {
+		t.Fatalf("event %+v, want 4000 B/s from both pods", ev)
+	}
+	addr, accepted := blackhole(t)
+	hung := redis.NewClient(&redis.Options{Addr: addr, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second})
+	t.Cleanup(func() { _ = hung.Close() })
+	p.b.shared.rc = hung
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.b.fetch()
+	}()
+	t.Cleanup(func() { _ = hung.Close(); <-done })
+	eventually(t, "the fetch to reach Redis", func() bool { return accepted() > 0 })
+	// Past its context's deadline, still waiting: the deadline does not
+	// bound a reply with these options.
+	time.Sleep(sessionStatsRedisTimeout + 200*time.Millisecond)
+	var ev sessionStatsEvent
+	for i := 0; i < sessionStatsRemoteMisses; i++ {
+		p.cb.Advance(time.Second)
+		eb.bytes.Add(3000)
+		start := time.Now()
+		ev = p.rd.next()
+		if d := time.Since(start); d > 100*time.Millisecond {
+			t.Errorf("tick %d took %v with Redis hung", i, d)
+		}
+	}
+	select {
+	case <-done:
+		t.Fatal("the fetch returned: Redis did not hang")
+	default:
+	}
+	if ev.BytesPerSec != 3000 || ev.Conns != 1 {
+		t.Errorf("event %d ticks into the hang %+v, want B's own 3000 B/s, conns 1", sessionStatsRemoteMisses, ev)
+	}
+}
+
+// Only entries a reader can still see something of are published: with a
+// request open, or ended within sessionStatsPublishFor. At most maxPublish,
+// the rest counted.
+func TestSharedStatsPublishes(t *testing.T) {
+	mr := miniredis.RunT(t)
+	s, clk := sharedPod(t, mr.Addr(), "pod-a")
+	open, recent, idle := statsKey("open", harnessHash), statsKey("recent", harnessHash), statsKey("idle", harnessHash)
+	s.release(s.acquire(idle, "", false), false)
+	clk.Advance(sessionStatsPublishFor - 5*time.Second)
+	s.release(s.acquire(recent, "", false), false)
+	clk.Advance(5*time.Second + time.Millisecond)
+	s.acquire(open, "", false)
+	s.publish()
+	for k, want := range map[sessionStatsKey]bool{open: true, recent: true, idle: false} {
+		if got := mr.Exists(sessionStatsRedisKey(k)); got != want {
+			t.Errorf("%s published %v, want %v", k.sessionID, got, want)
+		}
+	}
+	mr.FlushAll()
+	s.shared.maxPublish = 1
+	left := counterValue(t, promSessionStatsUnpublished)
+	s.publish()
+	if n := len(mr.Keys()); n != 1 {
+		t.Errorf("%d keys published at a cap of 1, want 1", n)
+	}
+	if got := counterValue(t, promSessionStatsUnpublished) - left; got != 1 {
+		t.Errorf("unpublished grew by %v, want 1", got)
+	}
+}
+
+// The key is the three parts, none spelling another's: the sessionID and
+// the domain are the token's and may hold anything.
+func TestSessionStatsRedisKey(t *testing.T) {
+	keys := []sessionStatsKey{
+		{sessionID: "a:b", domain: "c", infoHash: harnessHash},
+		{sessionID: "a", domain: "b:c", infoHash: harnessHash},
+		{sessionID: "a", domain: "bc", infoHash: harnessHash},
+		{sessionID: "ab", domain: "c", infoHash: harnessHash},
+		{sessionID: `a"`, domain: `"c`, infoHash: harnessHash},
+		{sessionID: `a`, domain: `""c`, infoHash: harnessHash},
+	}
+	seen := map[string]sessionStatsKey{}
+	for _, k := range keys {
+		rk := sessionStatsRedisKey(k)
+		if o, ok := seen[rk]; ok {
+			t.Errorf("%+v and %+v share %s", k, o, rk)
+		}
+		seen[rk] = k
+	}
+	if rk := sessionStatsRedisKey(statsKey("viewer-session", harnessHash)); !strings.HasPrefix(rk, sessionStatsSharedPrefix) || strings.Contains(rk, "viewer-session") {
+		t.Errorf("key %q, want the prefix and no session in clear", rk)
+	}
+}
+
+// A stream on B over HTTP reports A's download: the handler reads through
+// the shared reader and lets go of its key when it ends.
+func TestSessionStatsStreamReportsOtherPods(t *testing.T) {
+	mr := miniredis.RunT(t)
+	a, ca := sharedPod(t, mr.Addr(), "pod-a")
+	b, cb := sharedPod(t, mr.Addr(), "pod-b")
+	web := &Web{
+		claims:  &Claims{apiKey: "k", apiSecret: statsSecret},
+		stats:   b,
+		closing: make(chan struct{}),
+		gs:      cs.NewGracefulServer(time.Second),
+	}
+	srv := newStatsServer(t, web)
+	k := statsKey("s1", harnessHash)
+	e := a.acquire(k, "5M", false)
+	s := openStats(t, statsURL(srv.URL, harnessHash, statsToken(t, statsSecret, "s1")))
+	s.next(t)
+	sync := func() map[string]any {
+		ca.Advance(time.Second)
+		a.publish()
+		b.fetch()
+		cb.Advance(time.Second)
+		return s.next(t)
+	}
+	sync()
+	e.bytes.Add(2000)
+	ev := sync()
+	if field(t, ev, "bytes_per_sec") != 2000 || field(t, ev, "conns") != 1 || !boolField(t, ev, "active") || ev["rate"] != "5M" {
+		t.Errorf("event %v, want A's download", ev)
+	}
+	s.cancel()
+	eventually(t, "the stream to let go of its key", func() bool {
+		b.shared.mu.Lock()
+		defer b.shared.mu.Unlock()
+		return len(b.shared.watched) == 0
+	})
+}
+
+// NewWeb shares session stats through the limiter's Redis client: an entry
+// counted on it is in Redis within a second or two, under its own field.
+// Without a client (no bucket pool) nothing is shared.
+func TestNewWebSharesSessionStats(t *testing.T) {
+	set := flag.NewFlagSet("thp-test", flag.ContinueOnError)
+	for _, f := range RegisterWebFlags(nil) {
+		f.Apply(set)
+	}
+	c := cli.NewContext(cli.NewApp(), set, nil)
+	if web := NewWeb(c, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil); web.stats.shared != nil {
+		web.Close()
+		t.Fatal("stats shared without a Redis client")
+	} else {
+		web.Close()
+	}
+	mr := miniredis.RunT(t)
+	rc := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rc.Close() })
+	web := NewWeb(c, nil, nil, nil, nil, NewHybridBucketPool(rc), nil, nil, nil, nil, nil)
+	t.Cleanup(web.Close)
+	if web.stats.shared == nil {
+		t.Fatal("stats not shared with a Redis client")
+	}
+	k := statsKey("s1", harnessHash)
+	web.stats.acquire(k, "5M", false)
+	eventually(t, "the entry to be published", func() bool {
+		fields, _ := mr.HKeys(sessionStatsRedisKey(k))
+		return len(fields) == 1 && fields[0] == web.stats.shared.self
+	})
+}

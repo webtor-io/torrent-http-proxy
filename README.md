@@ -177,14 +177,15 @@ Contract for web-ui:
 
 ```
 GET <scheme>://<node host>/session-stats/<infohash>?token=<JWT minted by web-ui: sessionID, domain, hash=<infohash>, the viewer's usual claims and exp, no iat/nbf>&api-key=<key>
-host = the host of a thp export URL for this resource fetched with use-premium-domain=false (premium edge buffers SSE).
+host = the host of a thp export URL for this resource fetched with use-premium-domain=false (premium edge buffers SSE); with Redis any node's host reports the session's traffic on every node.
 200 text/event-stream, X-Accel-Buffering: no, no CORS. Event every 1 s: {"window_sec":5,"bytes_per_sec":…, "conns":…, "active":true|false, "rate":"5M"?, "throttled":0..1?} — active = a content request of this session for this infohash was open at some moment since this stream's previous event (open now, or ended since, however short; the first event: open now); a request counts, in active as in conns, from its final response headers: one still waiting upstream for its first byte (a transcoder segment not produced yet) is in neither, however long it waits; judge presence by active, not conns: conns is read once a second and misses segment fetches shorter than that. Proxies before active send no such field: fall back to conns > 0 or bytes_per_sec > 0 (the latter stays up to window_sec after the last byte). throttled = the limiter wait of this session's requests for this infohash, grace segments excepted, summed, over the window's wall time, clamped to 1 (one request: the share of time the limiter held it; N parallel requests held together read 1 at 1/N of the time, so judge the plan by throttled with bytes_per_sec near rate); omitted when no limited request was open in the window. First event has a zero-length window: treat its speed as unknown; until the stream is window_sec old, bytes_per_sec and throttled cover only its age.
 The stream ends at the token's exp and on thp shutdown: mint a new token for every open and reopen. 403 wrong or expired token, 429 over 4 streams per (session, domain, infohash) or 32 per session, 503 over 5000 per pod.
 ```
 
 The proxy serves this itself. It streams Server-Sent Events, one per second
-(the first one right away), about what this proxy instance delivers to the
-token's session for that torrent:
+(the first one right away), about what the proxy delivers to the token's
+session for that torrent: on every instance when Redis is configured, on
+this one when it is not (see "Every instance" below):
 
 ```
 data: {"window_sec":5,"bytes_per_sec":655360,"conns":1,"active":true,"rate":"5M","throttled":0.93}
@@ -248,7 +249,43 @@ Status codes: 400 for an infohash that is not 40 hex digits (checked first),
 included), 429 over 4 streams per (session, domain, infohash) or 32 per
 session, 503 over 5000 streams. The per-torrent cap is what one token can
 take, so a leaked token cannot lock its session out of other torrents. No
-answer carries CORS headers: the reader is web-ui's backend. Counts are per
-proxy instance, so call it on the same node as the content URLs, on a host
-with no buffering proxy in front: the events are ~120 bytes a second and a
-buffering proxy holds them back.
+answer carries CORS headers: the reader is web-ui's backend. Call it on a
+host with no buffering proxy in front: the events are ~120 bytes a second
+and a buffering proxy holds them back.
+
+### Every instance
+
+Each instance counts what it delivers in memory. With Redis configured (the
+limiter's, `--redis-host`), once a second it also writes a snapshot of its
+counts for every (session, domain, infohash) with a request open or ended
+in the last 10 s, in one pipeline: a Redis hash
+`session-stats:<sha1 of the three>` per key, a field per instance (a random
+id), expiring 5 s after the last write. In a second pipeline it reads the
+hashes of the keys its open streams watch. Each stream adds the other
+instances' events to its own: `bytes_per_sec` and `conns` add up, `active`
+is any instance's, `rate` is this instance's or else another's, and
+`throttled` is the sum of the instances that have one, clamped to 1 (each
+is its wait over the same window, and the instances share the session's
+bucket), absent when none has. Another instance's traffic shows a second or
+two later than this one's, and from its second snapshot on. An instance
+whose snapshot stops changing for 3 s (it is gone) drops out. While Redis
+fails, streams report their own instance only; a Redis that hangs is
+noticed by the 3 s rule, since the client waits up to its 30 s read timeout
+for a reply. A request on another instance that comes after 10 s of quiet
+there and is over within a second is not seen.
+
+Why: since rest-api#27 (vault-spread, 2026-12-18) the downloads of a
+torrent Vault holds whole go to a node picked per session while its stream
+stays on the torrent's home node, and web-ui opens one stream on one of the
+two hosts. Before, per instance was enough: every export URL of an infohash
+pointed at its home node. Without Redis an instance still reports only its
+own traffic, which is right while that holds.
+
+Cost, from 2026-12-18's numbers (3 instances; 771 keys, at most 819 in 7
+days; 331 open streams, at most 377): at most ~800 HSET + PEXPIRE a second
+and one HGETALL per key with a stream open (≤ ~380), in 6 pipelines a
+second for the cluster. At most 2000 keys an instance per publish; the rest
+are left out and counted. Metrics:
+`webtor_http_proxy_session_stats_redis_calls_total{op=publish|read,result=ok|error}`,
+`webtor_http_proxy_session_stats_unpublished_total`; a failed call logs a
+Warn at most once a minute.
