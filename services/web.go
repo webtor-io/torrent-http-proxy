@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 
 	"github.com/pkg/errors"
@@ -154,6 +155,11 @@ func init() {
 }
 
 func NewWeb(c *cli.Context, parser *URLParser, r *Resolver, pr *HTTPProxy, claims *Claims, bp *HybridBucketPool, ch *ClickHouse, ah *AccessHistory, sl *SessionLimiter, callers *InternalCallers, gate *PrivateGate) *Web {
+	// Session stats share the limiter's Redis client, when there is one.
+	var rc redis.UniversalClient
+	if bp != nil {
+		rc = bp.rc
+	}
 	return &Web{
 		host:             c.String(webHostFlag),
 		port:             c.Int(webPortFlag),
@@ -168,7 +174,7 @@ func NewWeb(c *cli.Context, parser *URLParser, r *Resolver, pr *HTTPProxy, claim
 		bandwidthLimit:   c.Bool(useBandwidthLimitFlag),
 		sl:               sl,
 		enforceSessionIP: c.Bool(enforceSessionIPFlag),
-		stats:            NewSessionStats(),
+		stats:            NewSessionStats(rc),
 		callers:          callers,
 		gate:             gate,
 		missing:          newMissingSources(missingSourceTTL),

@@ -2,6 +2,7 @@ package services
 
 import (
 	"bufio"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -16,21 +17,28 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 )
 
-// GET /session-stats/<infohash> streams, as Server-Sent Events, what this pod
-// is delivering to the caller's session for that torrent: the speed over the
-// last window, the content requests open now, whether one was open at all
-// since the previous event, the token's rate, and the time that traffic spent
-// in the tier's limiter over the window's wall time.
+// GET /session-stats/<infohash> streams, as Server-Sent Events, what the
+// proxy is delivering to the caller's session for that torrent: the speed
+// over the last window, the content requests open now, whether one was open
+// at all since the previous event, the token's rate, and the time that
+// traffic spent in the tier's limiter over the window's wall time.
 //
-// Per pod and in memory is enough: rest-api points every export URL of an
-// infohash at its rendezvous home node, ingress there reaches the thp pod on
-// the same node (internalTrafficPolicy Local), and web-ui opens this stream
-// on that node's direct-domain host (the premium edge in front of paid
-// export URLs buffers SSE). What another pod serves the session is not seen
-// here, by design.
+// Every pod's traffic, not only this one's (2026-12-18). Each pod counts what
+// it serves in memory; with Redis it also publishes those counts once a
+// second, and each stream merges the other pods' into its own pod's
+// (session_stats_shared.go). Per pod was enough while rest-api pointed every
+// export URL of an infohash at its rendezvous home node. Since rest-api#27
+// (vault-spread, 2026-12-18) the downloads of a torrent Vault holds whole go
+// to a node picked per session, its stream stays on the home node, and
+// web-ui opens this stream on one of the two hosts (ingress reaches the thp
+// pod on the same node, internalTrafficPolicy Local), so one pod saw half of
+// the viewer. Without Redis a pod reports what it serves itself, as before.
+// web-ui opens the stream on a node's direct-domain host: the premium edge
+// in front of paid export URLs buffers SSE.
 const (
 	sessionStatsPath = "/session-stats/"
 	// sessionStatsWindowSec is the span each event averages over.
@@ -136,6 +144,9 @@ type sessionStatsEntry struct {
 	// reader clears would. A count, not lastActive: two ends in one clock
 	// reading would look like none.
 	ends atomic.Int64
+	// id tells this entry from the key's earlier and later ones on this pod:
+	// other pods compare totals only between snapshots of one id.
+	id uint64
 
 	mu sync.Mutex
 	// limitedOpen integrates limitedConns over time up to limitedAt: the
@@ -165,6 +176,11 @@ type SessionStats struct {
 	perSession           map[sessionStatsSession]int // entries held, by session
 	maxEntries           int
 	maxEntriesPerSession int
+	made                 uint64 // entries ever made: the last id
+
+	// shared publishes the entries to Redis and reads other pods' there;
+	// nil without Redis: this pod's traffic only.
+	shared *sharedStats
 
 	streamsMu            sync.Mutex
 	keyStreams           map[sessionStatsKey]int
@@ -179,8 +195,16 @@ type SessionStats struct {
 	stopped  chan struct{}
 }
 
-func NewSessionStats() *SessionStats {
-	return newSessionStats(realStatsClock{})
+// NewSessionStats counts this pod's traffic and, with rc, shares it with
+// every pod through Redis (see sharedStats). rc nil: this pod's only.
+func NewSessionStats(rc redis.UniversalClient) *SessionStats {
+	s := newSessionStats(realStatsClock{})
+	if rc != nil {
+		s.shared = newSharedStats(rc, rand.Text())
+		tick, stopTick := s.clock.NewTicker(sessionStatsInterval)
+		go s.syncer(tick, stopTick)
+	}
+	return s
 }
 
 func newSessionStats(clock statsClock) *SessionStats {
@@ -306,7 +330,8 @@ func (s *SessionStats) open(k sessionStatsKey) *sessionStatsEntry {
 			domain:    strings.Clone(k.domain),
 			infoHash:  strings.Clone(k.infoHash),
 		}
-		e = &sessionStatsEntry{}
+		s.made++
+		e = &sessionStatsEntry{id: s.made}
 		s.entries[k] = e
 		s.perSession[k.session()]++
 		promSessionStatsEntries.Inc()
@@ -352,6 +377,9 @@ type statsTotals struct {
 type statsSample struct {
 	at    int64              // ns since epoch
 	entry *sessionStatsEntry // nil: the key had none
+	// inc is the entry's id in another pod's snapshot, which has no entry;
+	// 0 in this pod's samples.
+	inc uint64
 	statsTotals
 	conns int64
 	rate  string
@@ -362,6 +390,10 @@ func (s *SessionStats) sample(k sessionStatsKey) statsSample {
 	if e == nil {
 		return statsSample{at: s.now()}
 	}
+	return s.sampleEntry(e)
+}
+
+func (s *SessionStats) sampleEntry(e *sessionStatsEntry) statsSample {
 	e.mu.Lock()
 	now := s.now()
 	x := statsSample{
@@ -429,9 +461,10 @@ func newStatsRing(size int) *statsRing {
 }
 
 func (r *statsRing) push(x statsSample) {
-	if n := len(r.samples); n > 0 && r.samples[n-1].entry != x.entry {
+	if n := len(r.samples); n > 0 && (r.samples[n-1].entry != x.entry || r.samples[n-1].inc != x.inc) {
 		// The key's entry was dropped, and maybe made anew, since the last
-		// tick: the totals are another entry's and do not compare. The
+		// tick (on another pod: its snapshot names another id): the totals
+		// are another entry's and do not compare. The
 		// dropped one did nothing for the idle TTL before it went, far
 		// longer than the ring spans, and everything a new one holds came
 		// after the last tick, so the kept samples read as zeros.
@@ -718,10 +751,10 @@ func (s *Web) handleSessionStats(w http.ResponseWriter, r *http.Request) {
 	// web-ui mints a new token for each open and reopen.
 	expired := time.NewTimer(time.Until(expires))
 	defer expired.Stop()
-	ring := newStatsRing(sessionStatsWindowSec + 1)
+	rd := s.stats.newStatsReader(key)
+	defer rd.close()
 	for {
-		ring.push(s.stats.sample(key))
-		b, err := json.Marshal(ring.event())
+		b, err := json.Marshal(rd.next())
 		if err != nil {
 			logger.WithError(err).Error("failed to marshal session stats")
 			return
