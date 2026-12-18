@@ -280,9 +280,10 @@ plan an idle instance must not outvote the one serving the viewer. Another
 instance's traffic shows a second or two later than this one's, and from
 its second snapshot on. An instance whose snapshot stops changing for 3 s
 (it is gone) drops out, and so does every instance after 3 failed reads in
-a row; one without a snapshot of the key (it dropped the key, or its string
-expired) drops out at once. Each counts again from its second snapshot
-after that, so its speed is never averaged over the gap. While Redis fails,
+a row. An instance whose string lacks the key (it dropped the key) reads as
+a snapshot that stopped changing; one whose string expired drops out at
+once. Each counts again from its second snapshot after that, so its speed
+is never averaged over the gap. While Redis fails,
 streams report their own instance only. A Redis that hangs is noticed by
 the 3 s rule alone: the client waits up to its 30 s read timeout for a
 reply, and only then is the call counted as an error and logged, so for
@@ -301,12 +302,14 @@ pointed at its home node. Without Redis an instance still reports only its
 own traffic, which is right while that holds.
 
 Cost: at most 4 commands an instance a second (`SET`, `SADD`, `SMEMBERS`,
-`MGET`), ~12 for 3 instances, whatever the number of keys and streams; a
-hash per key took ~1600 to 2000 a second at 2026-12-18's numbers (771
+`MGET`, plus an `SREM` when an instance is gone), ~12 for 3 instances,
+whatever the number of keys and streams; a hash per key (never deployed)
+would have taken ~1600 to 2000 a second at 2026-12-18's numbers (771
 keys, at most 819 in 7 days; 331 open streams, at most 377). A snapshot is
-~150 bytes (measured: 147 typical, 157 at heavy magnitudes), so at ~260
-keys an instance writes ~40 KB a second and reads the other two
-instances' ~80 KB. At most 2000 keys an instance per write (~300 KB);
+~110 to 160 bytes (measured on synthetic keys: 113 idle, 147 typical, 157
+at heavy magnitudes), so at ~260 keys an instance writes 30 to 40 KB a
+second and reads the other two instances' 60 to 80 KB. At most 2000 keys
+an instance per write (up to ~300 KB);
 the rest are left out and counted, a different set every second, so
 above that no key is reliably shared. Metrics:
 `webtor_http_proxy_session_stats_redis_calls_total{op=publish|read,result=ok|error}`,

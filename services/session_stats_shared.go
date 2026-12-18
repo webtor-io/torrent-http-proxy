@@ -31,12 +31,14 @@ import (
 // Cost: at most 4 commands a pod a second (SET and SADD; SMEMBERS and MGET,
 // only while a stream is open on it), ~12 for 3 pods, whatever the number of
 // entries and streams (TestSharedStatsCommandsPerTick), plus an SREM after a
-// pod is gone. A hash per key and a field per pod, the layout before, took
-// ~1600–2000 a second on 2026-12-18 (771 entries, max 819 in 7 days; 331
-// streams, max 377), as much again as the limiter. Bytes: ~150 a snapshot
-// (TestSharedStatsSnapshotSize: 147 typical, 157 heavy), so at ~260 entries
-// a pod writes ~40 KB a second and reads the other two pods' ~80 KB; at the
-// 2000 cap ~300 KB and ~600 KB.
+// pod is gone. A hash per key and a field per pod, the first layout (never
+// deployed), would have taken ~1600–2000 a second at 2026-12-18's counts (2
+// commands an entry and 1 a watched key; 771 entries, max 819 in 7 days;
+// 331 streams, max 377), as much again as the limiter. Bytes: ~110–160 a
+// snapshot (TestSharedStatsSnapshotSize, synthetic: 113 idle unlimited, 147
+// limited, 157 heavy), so at ~260 entries a pod writes 30–40 KB a second
+// and reads the other two pods' 60–80 KB; at the 2000 cap up to ~300 KB and
+// ~600 KB.
 
 const (
 	// Every key carries the hash tag {p}, so that the one MGET of all the
@@ -49,12 +51,15 @@ const (
 	// Entries one publish writes at most; more are left out and counted.
 	// ~260 a pod, 50000 the map's cap.
 	sessionStatsPublishMax = 2000
-	// The context deadline of a publish or a fetch. It bounds the pool wait,
-	// the dial and the retries, not the wait for a reply: thp's client leaves
+	// The context deadline of each Redis call: a publish, and each of a
+	// fetch's (SMEMBERS, MGET, SREM). It bounds the pool wait, the dial and
+	// the retries, not the wait for a reply: thp's client leaves
 	// ContextTimeoutEnabled off, so a reply is awaited for its ReadTimeout
 	// (30 s). A Redis that hangs holds the pod's publish and fetch that long;
 	// the streams go on, see the fetch go stale, and fall back to their own
-	// pod within sessionStatsRemoteMisses ticks.
+	// pod within sessionStatsRemoteMisses ticks. One deadline per call: a
+	// call after a reply slower than this would fail at once on the deadline
+	// that reply spent (TestSharedStatsSlowRepliesStillRead).
 	sessionStatsRedisTimeout = 300 * time.Millisecond
 	// A pod's snapshot that has not advanced in this many reads in a row
 	// reads as nothing: the pod stopped publishing it, or is gone. Not one:
@@ -88,8 +93,9 @@ type sharedStats struct {
 
 	mu      sync.Mutex
 	watched map[string]int // key digest → this pod's open streams on it
-	// fetched is the last read of the watched keys: key digest → other
-	// pod's id → its snapshot. nil: none yet, or it failed.
+	// fetched is the last read: other pod's id → its snapshots of the
+	// watched keys, by key digest; every pod whose key was read is in it.
+	// nil: none yet, or it failed.
 	fetched map[string]map[string]statsSnapshot
 }
 
@@ -221,11 +227,9 @@ func (s *SessionStats) fetch() {
 	sh.mu.Lock()
 	keys := slices.Collect(maps.Keys(sh.watched))
 	sh.mu.Unlock()
-	got := make(map[string]map[string]statsSnapshot, len(keys))
+	got := make(map[string]map[string]statsSnapshot)
 	if len(keys) > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), sessionStatsRedisTimeout)
-		defer cancel()
-		blobs, err := sh.others(ctx)
+		blobs, err := sh.others()
 		sh.result("read", err)
 		if err != nil {
 			got = nil
@@ -235,12 +239,10 @@ func (s *SessionStats) fetch() {
 			if json.Unmarshal([]byte(blob), &snaps) != nil {
 				continue
 			}
+			got[pod] = make(map[string]statsSnapshot)
 			for _, k := range keys {
 				if p, ok := snaps[k]; ok {
-					if got[k] == nil {
-						got[k] = make(map[string]statsSnapshot)
-					}
-					got[k][pod] = p
+					got[pod][k] = p
 				}
 			}
 		}
@@ -252,11 +254,14 @@ func (s *SessionStats) fetch() {
 
 // others reads every other pod's key, by pod id: SMEMBERS, then one MGET of
 // its members, two round trips (simpler than pipelining the MGET of the last
-// read's members, which sees a new pod a tick late). A member whose key is
-// gone (the pod died and its key expired) leaves the set, best effort: one
-// left is tried again on the next read, and a live pod removed by mistake
-// adds itself back on its next publish.
-func (sh *sharedStats) others(ctx context.Context) (map[string]string, error) {
+// read's members, which sees a new pod a tick late), each with its own
+// deadline (see sessionStatsRedisTimeout). A member whose key is gone (the
+// pod died and its key expired) leaves the set, best effort: one left is
+// tried again on the next read, and a live pod removed by mistake adds
+// itself back on its next publish.
+func (sh *sharedStats) others() (map[string]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sessionStatsRedisTimeout)
+	defer cancel()
 	pods, err := sh.rc.SMembers(ctx, sessionStatsPodsKey).Result()
 	if err != nil {
 		return nil, err
@@ -270,6 +275,8 @@ func (sh *sharedStats) others(ctx context.Context) (map[string]string, error) {
 	for i, p := range pods {
 		keys[i] = sessionStatsPodKey(p)
 	}
+	ctx, cancel = context.WithTimeout(context.Background(), sessionStatsRedisTimeout)
+	defer cancel()
 	vals, err := sh.rc.MGet(ctx, keys...).Result()
 	if err != nil {
 		return nil, err
@@ -284,6 +291,8 @@ func (sh *sharedStats) others(ctx context.Context) (map[string]string, error) {
 		}
 	}
 	if len(gone) > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), sessionStatsRedisTimeout)
+		defer cancel()
 		_ = sh.rc.SRem(ctx, sessionStatsPodsKey, gone...).Err()
 	}
 	return blobs, nil
@@ -348,9 +357,9 @@ func (rd *statsReader) next() sessionStatsEvent {
 func (rd *statsReader) remote() []sessionStatsEvent {
 	sh := rd.stats.shared
 	sh.mu.Lock()
-	pods, ok := sh.fetched[rd.digest], sh.fetched != nil
+	fetched := sh.fetched
 	sh.mu.Unlock()
-	if !ok {
+	if fetched == nil {
 		// A failed read is a miss of every pod, as a hung one is (a stale
 		// fetch): past sessionStatsRemoteMisses a pod's ring starts afresh,
 		// and its speed is never averaged over the outage.
@@ -360,19 +369,34 @@ func (rd *statsReader) remote() []sessionStatsEvent {
 		return nil
 	}
 	var evs []sessionStatsEvent
-	sources := make(map[string]*remoteSource, len(pods))
-	for _, pod := range slices.Sorted(maps.Keys(pods)) {
+	sources := make(map[string]*remoteSource, len(fetched))
+	for _, pod := range slices.Sorted(maps.Keys(fetched)) {
 		src := rd.sources[pod]
-		if src == nil {
-			src = &remoteSource{ring: newStatsRing(sessionStatsWindowSec + 1)}
+		p, ok := fetched[pod][rd.digest]
+		var x statsSample
+		switch {
+		case ok:
+			if src == nil {
+				src = &remoteSource{ring: newStatsRing(sessionStatsWindowSec + 1)}
+			}
+			x = p.sample()
+		case src == nil:
+			continue
+		default:
+			// The pod's key was read without this key's snapshot: its entry
+			// was dropped (or left out at the cap). Its last snapshot again,
+			// not advanced: a miss, nothing past the misses, and an entry
+			// made anew before them is read over the kept ring, whose zeroed
+			// totals are exact (the dropped one was idle 60 s), as this
+			// pod's own ring reads it.
+			x = src.ring.samples[len(src.ring.samples)-1]
 		}
 		sources[pod] = src
-		if ev, ok := src.read(pods[pod].sample()); ok {
+		if ev, ok := src.read(x); ok {
 			evs = append(evs, ev)
 		}
 	}
-	// A pod with no snapshot of the key (its entry is gone, or the pod and
-	// its key) is forgotten.
+	// A pod whose key is gone (it died, its key expired) is forgotten.
 	rd.sources = sources
 	return evs
 }
