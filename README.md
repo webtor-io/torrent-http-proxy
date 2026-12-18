@@ -259,30 +259,35 @@ and a buffering proxy holds them back.
 Each instance counts what it delivers in memory. With Redis configured (the
 limiter's, `--redis-host`), once a second it also writes a snapshot of its
 counts for every (session, domain, infohash) it holds, idle ones included
-(a key is held 60 s after its last request), in one pipeline: a Redis hash
-`session-stats:<sha1 of the three>` per key, with a field per instance (a
-random id). The key expires 5 s after the last write by any instance; the
-field of an instance that is gone may linger while others write the key,
-and is never counted, since it no longer changes. In a second pipeline the
-instance reads the hashes of the keys its open streams watch. Each stream
-adds the other instances' events to its own: `bytes_per_sec` and `conns`
-add up, `active` is any instance's, and `throttled` is the sum of the
-instances that have one, clamped to 1 (each is its wait over the same
-window, and the instances share the session's bucket), absent when none
-has. `rate` is this instance's while it has a request active, else that of
-the first other instance with one active, else this instance's, else
-another's: a key keeps the rate of its last request the 60 s it is held,
-and after a change of plan an idle instance must not outvote the one
-serving the viewer. Another instance's traffic shows a second or two later
-than this one's, and from its second snapshot on. An instance whose
-snapshot stops changing for 3 s (it is gone) drops out, and so does every
-instance after 3 failed reads in a row; either counts again from its second
-snapshot after that, so its speed is never averaged over the gap. While
-Redis fails, streams report their own instance only. A Redis that hangs is
-noticed by the 3 s rule alone: the client waits up to its 30 s read timeout
-for a reply, and only then is the call counted as an error and logged, so
-for that long streams report their own instance with no metric saying so.
-A Redis slow enough to stretch the 1 s write-and-read cycle past about 3 s
+(a key is held 60 s after its last request), all in one Redis string of its
+own, `session-stats:{p}:<instance id>` (a random id; a JSON object by the
+sha1 of the three, no session in clear), which expires 5 s after its last
+write, and adds its id to the set `session-stats:{p}`: one pipeline, `SET`
+and `SADD`. While it has a stream open it then reads the set (`SMEMBERS`)
+and the other instances' strings in one `MGET`, and keeps the snapshots of
+the keys its streams watch; an id whose string has expired (the instance is
+gone) is removed from the set (`SREM`), and an instance removed by mistake
+adds itself back on its next write. `{p}` is a hash tag: both names are in
+one slot, so the `MGET` is valid under Redis Cluster too. Each stream adds
+the other instances' events to its own: `bytes_per_sec` and `conns` add up,
+`active` is any instance's, and `throttled` is the sum of the instances
+that have one, clamped to 1 (each is its wait over the same window, and the
+instances share the session's bucket), absent when none has. `rate` is this
+instance's while it has a request active, else that of the first other
+instance with one active, else this instance's, else another's: a key keeps
+the rate of its last request the 60 s it is held, and after a change of
+plan an idle instance must not outvote the one serving the viewer. Another
+instance's traffic shows a second or two later than this one's, and from
+its second snapshot on. An instance whose snapshot stops changing for 3 s
+(it is gone) drops out, and so does every instance after 3 failed reads in
+a row; one without a snapshot of the key (it dropped the key, or its string
+expired) drops out at once. Each counts again from its second snapshot
+after that, so its speed is never averaged over the gap. While Redis fails,
+streams report their own instance only. A Redis that hangs is noticed by
+the 3 s rule alone: the client waits up to its 30 s read timeout for a
+reply, and only then is the call counted as an error and logged, so for
+that long streams report their own instance with no metric saying so. A
+Redis slow enough to stretch the 1 s write-and-read cycle past about 3 s
 reads like one that hangs: own instance only, possibly flickering between
 that and every instance. The first request of a key on another instance
 (its first there, or the first after 60 s of quiet), over before that
@@ -295,11 +300,14 @@ two hosts. Before, per instance was enough: every export URL of an infohash
 pointed at its home node. Without Redis an instance still reports only its
 own traffic, which is right while that holds.
 
-Cost, from 2026-12-18's numbers (3 instances; 771 keys, at most 819 in 7
-days; 331 open streams, at most 377): ~800 HSET + PEXPIRE a second (every
-key) and one HGETALL per key with a stream open (≤ ~380), in 6 pipelines a
-second for the cluster. At most 2000 keys an instance per publish (~260
-now); the rest are left out and counted, a different set every second, so
+Cost: at most 4 commands an instance a second (`SET`, `SADD`, `SMEMBERS`,
+`MGET`), ~12 for 3 instances, whatever the number of keys and streams; a
+hash per key took ~1600 to 2000 a second at 2026-12-18's numbers (771
+keys, at most 819 in 7 days; 331 open streams, at most 377). A snapshot is
+~150 bytes (measured: 147 typical, 157 at heavy magnitudes), so at ~260
+keys an instance writes ~40 KB a second and reads the other two
+instances' ~80 KB. At most 2000 keys an instance per write (~300 KB);
+the rest are left out and counted, a different set every second, so
 above that no key is reliably shared. Metrics:
 `webtor_http_proxy_session_stats_redis_calls_total{op=publish|read,result=ok|error}`,
 `webtor_http_proxy_session_stats_unpublished_total`; a failed call logs a

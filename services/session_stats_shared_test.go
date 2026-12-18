@@ -1,6 +1,7 @@
 package services
 
 import (
+	"encoding/json"
 	"flag"
 	"math"
 	"net"
@@ -60,6 +61,21 @@ func (p *twoPods) sync() {
 func (p *twoPods) tick() sessionStatsEvent {
 	p.sync()
 	return p.rd.next()
+}
+
+// published is pod's snapshots in Redis by key digest: nil when its key is
+// not there.
+func published(t *testing.T, mr *miniredis.Miniredis, pod string) map[string]statsSnapshot {
+	t.Helper()
+	b, err := mr.Get(sessionStatsPodKey(pod))
+	if err != nil {
+		return nil
+	}
+	var snaps map[string]statsSnapshot
+	if err := json.Unmarshal([]byte(b), &snaps); err != nil {
+		t.Fatal(err)
+	}
+	return snaps
 }
 
 func throttledOf(ev sessionStatsEvent) float64 {
@@ -205,8 +221,9 @@ func TestSharedStatsOwnFieldCountsOnce(t *testing.T) {
 			t.Fatalf("tick %d: %+v, want B's own 1000 B/s and conns 1, once", i, ev)
 		}
 	}
-	if fields, _ := p.mr.HKeys(sessionStatsRedisKey(k)); len(fields) != 1 || fields[0] != "pod-b" {
-		t.Errorf("fields %v, want B's own published", fields)
+	member, _ := p.mr.IsMember(sessionStatsPodsKey, "pod-b")
+	if _, ok := published(t, p.mr, "pod-b")[sessionStatsDigest(k)]; !ok || !member {
+		t.Errorf("B's own snapshot published %v, B in the set %v: want both", ok, member)
 	}
 }
 
@@ -317,8 +334,9 @@ func TestSharedStatsFirstRequestAfterQuietSeen(t *testing.T) {
 	}
 }
 
-// The key expires with no pod publishing it: its pods read as nothing at
-// once, misses or not.
+// A pod that is gone: its key expires sessionStatsSharedTTL after its last
+// publish, and then it reads as nothing at once, misses or not, the stream
+// forgets it and its id leaves the set.
 func TestSharedStatsExpiredKey(t *testing.T) {
 	k := statsKey("s1", harnessHash)
 	p := newTwoPods(t, k)
@@ -329,7 +347,7 @@ func TestSharedStatsExpiredKey(t *testing.T) {
 	if ev := p.tick(); ev.Conns != 1 {
 		t.Fatalf("event %+v, want A's open request", ev)
 	}
-	if ttl := p.mr.TTL(sessionStatsRedisKey(k)); ttl != sessionStatsSharedTTL {
+	if ttl := p.mr.TTL(sessionStatsPodKey("pod-a")); ttl != sessionStatsSharedTTL {
 		t.Errorf("key TTL %v, want %v", ttl, sessionStatsSharedTTL)
 	}
 	p.mr.FastForward(sessionStatsSharedTTL)
@@ -337,6 +355,79 @@ func TestSharedStatsExpiredKey(t *testing.T) {
 	p.b.fetch()
 	if ev := p.rd.next(); ev.Conns != 0 {
 		t.Errorf("event after the key expired %+v, want nothing from A", ev)
+	}
+	if len(p.rd.sources) != 0 {
+		t.Errorf("stream's sources %v after A's key expired, want A forgotten", p.rd.sources)
+	}
+	if member, _ := p.mr.IsMember(sessionStatsPodsKey, "pod-a"); member {
+		t.Error("A still in the set after its key expired")
+	}
+}
+
+// A live pod removed from the set by mistake (a reader saw its key gone just
+// before it published again) is back on its next publish, and counts again
+// from its second snapshot after that.
+func TestSharedStatsPodRemovedByMistakeRejoins(t *testing.T) {
+	k := statsKey("s1", harnessHash)
+	p := newTwoPods(t, k)
+	e := p.a.acquire(k, "", false)
+	p.a.publish()
+	p.b.fetch()
+	p.rd.next()
+	if _, err := p.mr.SRem(sessionStatsPodsKey, "pod-a"); err != nil {
+		t.Fatal(err)
+	}
+	p.cb.Advance(time.Second)
+	p.b.fetch()
+	p.rd.next()
+	var ev sessionStatsEvent
+	for i := 0; i < 2; i++ {
+		e.bytes.Add(1000)
+		ev = p.tick()
+	}
+	if member, _ := p.mr.IsMember(sessionStatsPodsKey, "pod-a"); !member {
+		t.Error("A not back in the set after its next publish")
+	}
+	if ev.BytesPerSec != 1000 || ev.Conns != 1 {
+		t.Errorf("second event after A was back %+v, want A's 1000 B/s and conns 1", ev)
+	}
+}
+
+// A pod's key without a watched key's snapshot (its entry there is gone, its
+// other entries keep the key): that pod is forgotten for the key at once, and
+// an entry made there later counts from its second snapshot, its speed never
+// averaged over the gap. Kept, the stream read the new entry's first second
+// over the old ring's span.
+func TestSharedStatsEntryGoneFromPodForgotten(t *testing.T) {
+	k := statsKey("s1", harnessHash)
+	p := newTwoPods(t, k)
+	p.a.acquire(statsKey("s2", harnessHash), "", false)
+	e := p.a.acquire(k, "", false)
+	p.a.publish()
+	p.b.fetch()
+	p.rd.next()
+	e.bytes.Add(1000)
+	if ev := p.tick(); ev.BytesPerSec != 1000 {
+		t.Fatalf("event %+v, want A's 1000 B/s", ev)
+	}
+	p.a.release(e, false)
+	p.a.idleTTL = -1
+	p.a.sweep()
+	if p.a.lookup(k) != nil || p.a.lookup(statsKey("s2", harnessHash)) == nil {
+		t.Fatal("A's entry of s1 not dropped, or of s2 dropped")
+	}
+	for i := 0; i < 2*sessionStatsWindowSec; i++ {
+		if ev := p.tick(); ev.BytesPerSec != 0 || ev.Conns != 0 || len(p.rd.sources) != 0 {
+			t.Fatalf("event %d with s1 gone from A's key %+v, sources %v: want A forgotten", i, ev, p.rd.sources)
+		}
+	}
+	e = p.a.acquire(k, "", false)
+	for i := 0; i < 3; i++ {
+		e.bytes.Add(10000)
+		ev := p.tick()
+		if i == 0 && ev.BytesPerSec != 0 || i > 0 && ev.BytesPerSec != 10000 {
+			t.Errorf("event %d after A's entry was made anew %+v, want nothing yet, then 10000 B/s", i, ev)
+		}
 	}
 }
 
@@ -540,17 +631,17 @@ func TestSharedStatsPublishes(t *testing.T) {
 	clk.Advance(sessionStatsIdleTTL)
 	s.acquire(open, "", false)
 	s.publish()
+	snaps := published(t, mr, "pod-a")
 	for _, k := range []sessionStatsKey{open, idle} {
-		if !mr.Exists(sessionStatsRedisKey(k)) {
+		if _, ok := snaps[sessionStatsDigest(k)]; !ok {
 			t.Errorf("%s not published", k.sessionID)
 		}
 	}
-	mr.FlushAll()
 	s.shared.maxPublish = 1
 	left := counterValue(t, promSessionStatsUnpublished)
 	s.publish()
-	if n := len(mr.Keys()); n != 1 {
-		t.Errorf("%d keys published at a cap of 1, want 1", n)
+	if n := len(published(t, mr, "pod-a")); n != 1 {
+		t.Errorf("%d entries published at a cap of 1, want 1", n)
 	}
 	if got := counterValue(t, promSessionStatsUnpublished) - left; got != 1 {
 		t.Errorf("unpublished grew by %v, want 1", got)
@@ -581,9 +672,9 @@ func TestSharedStatsPublishCopiesAtMostTheCap(t *testing.T) {
 	}
 }
 
-// The key is the three parts, none spelling another's: the sessionID and
-// the domain are the token's and may hold anything.
-func TestSessionStatsRedisKey(t *testing.T) {
+// The digest is of the three parts, none spelling another's: the sessionID
+// and the domain are the token's and may hold anything.
+func TestSessionStatsDigest(t *testing.T) {
 	keys := []sessionStatsKey{
 		{sessionID: "a:b", domain: "c", infoHash: harnessHash},
 		{sessionID: "a", domain: "b:c", infoHash: harnessHash},
@@ -594,14 +685,36 @@ func TestSessionStatsRedisKey(t *testing.T) {
 	}
 	seen := map[string]sessionStatsKey{}
 	for _, k := range keys {
-		rk := sessionStatsRedisKey(k)
-		if o, ok := seen[rk]; ok {
-			t.Errorf("%+v and %+v share %s", k, o, rk)
+		d := sessionStatsDigest(k)
+		if o, ok := seen[d]; ok {
+			t.Errorf("%+v and %+v share %s", k, o, d)
 		}
-		seen[rk] = k
+		seen[d] = k
 	}
-	if rk := sessionStatsRedisKey(statsKey("viewer-session", harnessHash)); !strings.HasPrefix(rk, sessionStatsSharedPrefix) || strings.Contains(rk, "viewer-session") {
-		t.Errorf("key %q, want the prefix and no session in clear", rk)
+	if d := sessionStatsDigest(statsKey("viewer-session", harnessHash)); strings.Contains(d, "viewer-session") {
+		t.Errorf("digest %q, want no session in clear", d)
+	}
+}
+
+// Every key has one hash tag, so that the MGET of all the pods' keys names
+// one slot under Redis Cluster, which refuses it CROSSSLOT otherwise. miniredis
+// checks neither (its CLUSTER KEYSLOT answers 163 for any key), so the tag is
+// read here by Redis Cluster's rule: what is between the first '{' and the
+// next '}', when not empty, else the whole key.
+func TestSessionStatsKeysShareHashTag(t *testing.T) {
+	hashed := func(key string) string {
+		if i := strings.IndexByte(key, '{'); i >= 0 {
+			if j := strings.IndexByte(key[i+1:], '}'); j > 0 {
+				return key[i+1 : i+1+j]
+			}
+		}
+		return key
+	}
+	want := hashed(sessionStatsPodsKey)
+	for _, pod := range []string{"pod-a", "TNXVYJ5WV4OKMKBRFHKXZ3NFRM"} {
+		if got := hashed(sessionStatsPodKey(pod)); got != want {
+			t.Errorf("pod %s's key hashes %q, the set %q: want one slot", pod, got, want)
+		}
 	}
 }
 
@@ -644,7 +757,7 @@ func TestSessionStatsStreamReportsOtherPods(t *testing.T) {
 }
 
 // NewWeb shares session stats through the limiter's Redis client: an entry
-// counted on it is in Redis within a second or two, under its own field.
+// counted on it is in Redis within a second or two, in its own key.
 // Without a client (no bucket pool) nothing is shared.
 func TestNewWebSharesSessionStats(t *testing.T) {
 	set := flag.NewFlagSet("thp-test", flag.ContinueOnError)
@@ -669,21 +782,102 @@ func TestNewWebSharesSessionStats(t *testing.T) {
 	k := statsKey("s1", harnessHash)
 	web.stats.acquire(k, "5M", false)
 	eventually(t, "the entry to be published", func() bool {
-		fields, _ := mr.HKeys(sessionStatsRedisKey(k))
-		return len(fields) == 1 && fields[0] == web.stats.shared.self
+		member, _ := mr.IsMember(sessionStatsPodsKey, web.stats.shared.self)
+		_, ok := published(t, mr, web.stats.shared.self)[sessionStatsDigest(k)]
+		return member && ok
 	})
-	// And it reads the keys its streams watch: another pod's field reaches
-	// a stream's next tick.
+	// And it reads the keys its streams watch: another pod's snapshot
+	// reaches a stream's next tick.
 	a, _ := sharedPod(t, mr.Addr(), "pod-a")
 	ka := statsKey("s2", harnessHash)
 	a.acquire(ka, "5M", false)
 	a.publish()
 	rd := web.stats.newStatsReader(ka)
 	defer rd.close()
-	eventually(t, "another pod's field to be read", func() bool {
+	eventually(t, "another pod's snapshot to be read", func() bool {
 		sh := web.stats.shared
 		sh.mu.Lock()
 		defer sh.mu.Unlock()
-		return sh.fetched[sessionStatsRedisKey(ka)]["pod-a"] != ""
+		_, ok := sh.fetched[sessionStatsDigest(ka)]["pod-a"]
+		return ok
 	})
+}
+
+// The owner's requirement (2026-12-18): Redis commands do not grow with the
+// entries and the streams. A pod's tick is SET and SADD, and SMEMBERS and
+// MGET while a stream is open on it, with one entry and with 1000, every
+// one of them watched. A hash per key took 2 commands an entry and 1 a
+// watched key: ~2000 a second on Dragonfly, as much again as the limiter.
+func TestSharedStatsCommandsPerTick(t *testing.T) {
+	count := func(entries int) int {
+		mr := miniredis.RunT(t)
+		a, _ := sharedPod(t, mr.Addr(), "pod-a")
+		b, _ := sharedPod(t, mr.Addr(), "pod-b")
+		for i := 0; i < entries; i++ {
+			k := statsKey(strconv.Itoa(i), harnessHash)
+			a.acquire(k, "5M", false)
+			b.acquire(k, "5M", false)
+			t.Cleanup(b.newStatsReader(k).close)
+		}
+		tick := func() {
+			a.publish()
+			b.publish()
+			b.fetch()
+		}
+		tick() // dials, and the client's HELLO
+		before := mr.CommandCount()
+		tick()
+		n := mr.CommandCount() - before
+		b.shared.mu.Lock()
+		defer b.shared.mu.Unlock()
+		if len(b.shared.fetched) != entries {
+			t.Fatalf("B read %d of %d keys from A", len(b.shared.fetched), entries)
+		}
+		return n
+	}
+	one, many := count(1), count(1000)
+	if one != 6 || many != one {
+		t.Errorf("a tick of two pods, one reading: %d commands with 1 entry, %d with 1000; want 6 each", one, many)
+	}
+}
+
+// A snapshot's size in a pod's key, for the cost in the docs: an entry of a
+// limited viewer at typical magnitudes (147 B), and a heavy one's past
+// today's (157 B: a pod up 30 days, 10 million entries made, 100 GiB and
+// 1000 s of limiter wait).
+func TestSharedStatsSnapshotSize(t *testing.T) {
+	cases := []struct {
+		name              string
+		up, open          time.Duration
+		made              uint64
+		bytes, wait, ends int64
+		maxPerSnapshot    float64
+	}{
+		{"typical", 3 * 24 * time.Hour, 10 * time.Minute, 200_000, 2 << 30, int64(60 * time.Second), 30, 150},
+		{"heavy", 30 * 24 * time.Hour, time.Hour, 10_000_000, 100 << 30, int64(1000 * time.Second), 1000, 165},
+	}
+	for _, c := range cases {
+		mr := miniredis.RunT(t)
+		s, clk := sharedPod(t, mr.Addr(), "pod-a")
+		clk.Advance(c.up)
+		s.made = c.made
+		const n = 270
+		for i := 0; i < n; i++ {
+			e := s.acquire(statsKey(strconv.Itoa(i), harnessHash), "50M", true)
+			e.bytes.Add(c.bytes)
+			e.wait.Add(c.wait)
+			e.ends.Add(c.ends)
+		}
+		clk.Advance(c.open)
+		s.publish()
+		b, err := mr.Get(sessionStatsPodKey("pod-a"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		per := float64(len(b)) / n
+		t.Logf("%s: %d entries, %d B, %.0f B a snapshot", c.name, n, len(b), per)
+		if per > c.maxPerSnapshot {
+			t.Errorf("%s: %.0f B a snapshot, the docs say at most %v", c.name, per, c.maxPerSnapshot)
+		}
+	}
 }

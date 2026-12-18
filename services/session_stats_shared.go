@@ -19,21 +19,32 @@ import (
 
 // Session stats shared by every pod through Redis, the way the limiter's
 // balance is (hybrid_bucket.go). Once a second each pod writes, in one
-// pipeline, a snapshot of each of its entries, idle ones too: one Redis hash
-// per key, a field per pod. Then, in a second pipeline, it
-// reads the hashes of the keys its open streams watch. Each stream takes its
-// key's fields from that read on its own tick, keeps a ring per other pod,
-// takes each one's event as it takes its own pod's, and adds them up
-// (mergeStatsEvents). Neither a stream's tick nor the content path (acquire,
-// release, Write) calls Redis.
+// pipeline, a snapshot of each of its entries, idle ones too, all in one
+// string key of its own (a JSON object by key digest), and adds its id to the
+// set of pods. Then it reads the set and, in one MGET, the other pods' keys,
+// and keeps the snapshots of the keys its open streams watch. Each stream
+// takes its key's snapshots from that read on its own tick, keeps a ring per
+// other pod, takes each one's event as it takes its own pod's, and adds them
+// up (mergeStatsEvents). Neither a stream's tick nor the content path
+// (acquire, release, Write) calls Redis.
 //
-// Cost (2026-12-18, 3 pods): 771 entries (max 819 in 7 days) and 331 open
-// streams (max 377). ~800 HSET+PEXPIRE a second (every entry) and at most
-// one HGETALL per watched key, ≤ ~380: 6 pipelines a second for the cluster.
+// Cost: at most 4 commands a pod a second (SET and SADD; SMEMBERS and MGET,
+// only while a stream is open on it), ~12 for 3 pods, whatever the number of
+// entries and streams (TestSharedStatsCommandsPerTick), plus an SREM after a
+// pod is gone. A hash per key and a field per pod, the layout before, took
+// ~1600–2000 a second on 2026-12-18 (771 entries, max 819 in 7 days; 331
+// streams, max 377), as much again as the limiter. Bytes: ~150 a snapshot
+// (TestSharedStatsSnapshotSize: 147 typical, 157 heavy), so at ~260 entries
+// a pod writes ~40 KB a second and reads the other two pods' ~80 KB; at the
+// 2000 cap ~300 KB and ~600 KB.
 
 const (
-	sessionStatsSharedPrefix = "session-stats:"
-	// A key outlives the last publish of it by this much.
+	// Every key carries the hash tag {p}, so that the one MGET of all the
+	// pods' keys names one slot under Redis Cluster too. Dragonfly and a
+	// plain Redis ignore it.
+	sessionStatsPodsKey   = "session-stats:{p}"  // the set of pod ids
+	sessionStatsPodPrefix = "session-stats:{p}:" // + a pod's id: its snapshots
+	// A pod's key outlives its last publish by this much.
 	sessionStatsSharedTTL = 5 * time.Second
 	// Entries one publish writes at most; more are left out and counted.
 	// ~260 a pod, 50000 the map's cap.
@@ -55,7 +66,7 @@ const (
 var (
 	promSessionStatsRedisCalls = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "webtor_http_proxy_session_stats_redis_calls_total",
-		Help: "HTTP Proxy session stats Redis pipelines (publish, read: one each a second), by result (ok, error)",
+		Help: "HTTP Proxy session stats Redis calls (publish: one pipeline, read: SMEMBERS and MGET; each once a second), by result (ok, error)",
 	}, []string{"op", "result"})
 	promSessionStatsUnpublished = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "webtor_http_proxy_session_stats_unpublished_total",
@@ -69,17 +80,17 @@ func init() {
 
 type sharedStats struct {
 	rc redis.UniversalClient
-	// self is this pod's field in every key: random, so the old and the new
-	// pod of a node in a rollout have one each.
+	// self is this pod's id, in the set and in its key's name: random, so
+	// the old and the new pod of a node in a rollout have one each.
 	self       string
 	maxPublish int
 	warned     atomic.Int64 // unix ns of the last warning
 
 	mu      sync.Mutex
-	watched map[string]int // Redis key → this pod's open streams on it
-	// fetched is the last read of the watched keys: Redis key → fields.
-	// nil: none yet, or it failed.
-	fetched map[string]map[string]string
+	watched map[string]int // key digest → this pod's open streams on it
+	// fetched is the last read of the watched keys: key digest → other
+	// pod's id → its snapshot. nil: none yet, or it failed.
+	fetched map[string]map[string]statsSnapshot
 }
 
 func newSharedStats(rc redis.UniversalClient, self string) *sharedStats {
@@ -102,12 +113,16 @@ func (sh *sharedStats) result(op string, err error) {
 	logrus.WithError(err).WithField("op", op).Warn("session stats Redis call failed, streams report this pod's traffic only")
 }
 
-// sessionStatsRedisKey names k's hash. A digest of the parts quoted, so that
-// no sessionID or domain (the token's: either may hold ':') spells another
-// key's, and no session in clear.
-func sessionStatsRedisKey(k sessionStatsKey) string {
+// sessionStatsDigest names k in a pod's snapshots. A digest of the parts
+// quoted, so that no sessionID or domain (the token's: either may hold ':')
+// spells another key's, and no session in clear.
+func sessionStatsDigest(k sessionStatsKey) string {
 	sum := sha1.Sum(fmt.Appendf(nil, "%q%q%q", k.sessionID, k.domain, k.infoHash))
-	return sessionStatsSharedPrefix + hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:])
+}
+
+func sessionStatsPodKey(pod string) string {
+	return sessionStatsPodPrefix + pod
 }
 
 // statsSnapshot is a statsSample as other pods read it. At is ns since the
@@ -149,10 +164,11 @@ func (s *SessionStats) syncer(tick <-chan time.Time, stopTick func()) {
 	}
 }
 
-// publish writes, in one pipeline, a snapshot of every entry, up to
-// maxPublish. Idle ones too (an entry lives sessionStatsIdleTTL after its
-// last request): a stream then has a baseline of another pod's quiet entry,
-// and sees the first request there after a pause however short.
+// publish writes a snapshot of every entry, up to maxPublish, into this
+// pod's key, and its id into the set: one pipeline of two commands. Idle
+// entries too (an entry lives sessionStatsIdleTTL after its last request): a
+// stream then has a baseline of another pod's quiet entry, and sees the first
+// request there after a pause however short.
 func (s *SessionStats) publish() {
 	// s.mu is taken by every counted response (open): it is held over the
 	// entries copied, at most maxPublish, not over a map at its cap.
@@ -178,47 +194,54 @@ func (s *SessionStats) publish() {
 	if n == 0 {
 		return
 	}
+	snaps := make(map[string]statsSnapshot, n)
+	for i, e := range entries {
+		x := s.sampleEntry(e)
+		snaps[sessionStatsDigest(keys[i])] = statsSnapshot{
+			Inc: e.id, At: x.at, Bytes: x.bytes, Wait: x.wait, LimitedOpen: x.limitedOpen,
+			Ends: x.ends, Conns: x.conns, Rate: x.rate,
+		}
+	}
+	b, _ := json.Marshal(snaps)
 	ctx, cancel := context.WithTimeout(context.Background(), sessionStatsRedisTimeout)
 	defer cancel()
 	pipe := s.shared.rc.Pipeline()
-	for i, e := range entries {
-		x := s.sampleEntry(e)
-		b, _ := json.Marshal(statsSnapshot{
-			Inc: e.id, At: x.at, Bytes: x.bytes, Wait: x.wait, LimitedOpen: x.limitedOpen,
-			Ends: x.ends, Conns: x.conns, Rate: x.rate,
-		})
-		key := sessionStatsRedisKey(keys[i])
-		pipe.HSet(ctx, key, s.shared.self, b)
-		pipe.PExpire(ctx, key, sessionStatsSharedTTL)
-	}
+	// The key before the id: a pod a reader finds in the set has its key.
+	pipe.Set(ctx, sessionStatsPodKey(s.shared.self), b, sessionStatsSharedTTL)
+	pipe.SAdd(ctx, sessionStatsPodsKey, s.shared.self)
 	_, err := pipe.Exec(ctx)
 	s.shared.result("publish", err)
 }
 
-// fetch reads, in one pipeline, the hashes of every key a stream on this pod
-// watches, for the streams to take on their ticks.
+// fetch reads the other pods' snapshots of every key a stream on this pod
+// watches, for the streams to take on their ticks. Each pod's key is parsed
+// once here; a stream's tick only looks its key up.
 func (s *SessionStats) fetch() {
 	sh := s.shared
 	sh.mu.Lock()
 	keys := slices.Collect(maps.Keys(sh.watched))
 	sh.mu.Unlock()
-	got := make(map[string]map[string]string, len(keys))
+	got := make(map[string]map[string]statsSnapshot, len(keys))
 	if len(keys) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), sessionStatsRedisTimeout)
 		defer cancel()
-		pipe := sh.rc.Pipeline()
-		cmds := make([]*redis.MapStringStringCmd, len(keys))
-		for i, k := range keys {
-			cmds[i] = pipe.HGetAll(ctx, k)
-		}
-		_, err := pipe.Exec(ctx)
+		blobs, err := sh.others(ctx)
 		sh.result("read", err)
 		if err != nil {
 			got = nil
 		}
-		for i, k := range keys {
-			if err == nil {
-				got[k] = cmds[i].Val() // {} once the key expired
+		for pod, blob := range blobs {
+			var snaps map[string]statsSnapshot
+			if json.Unmarshal([]byte(blob), &snaps) != nil {
+				continue
+			}
+			for _, k := range keys {
+				if p, ok := snaps[k]; ok {
+					if got[k] == nil {
+						got[k] = make(map[string]statsSnapshot)
+					}
+					got[k][pod] = p
+				}
 			}
 		}
 	}
@@ -227,14 +250,53 @@ func (s *SessionStats) fetch() {
 	sh.mu.Unlock()
 }
 
+// others reads every other pod's key, by pod id: SMEMBERS, then one MGET of
+// its members, two round trips (simpler than pipelining the MGET of the last
+// read's members, which sees a new pod a tick late). A member whose key is
+// gone (the pod died and its key expired) leaves the set, best effort: one
+// left is tried again on the next read, and a live pod removed by mistake
+// adds itself back on its next publish.
+func (sh *sharedStats) others(ctx context.Context) (map[string]string, error) {
+	pods, err := sh.rc.SMembers(ctx, sessionStatsPodsKey).Result()
+	if err != nil {
+		return nil, err
+	}
+	// This pod's own entries are sampled from memory.
+	pods = slices.DeleteFunc(pods, func(p string) bool { return p == sh.self })
+	if len(pods) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, len(pods))
+	for i, p := range pods {
+		keys[i] = sessionStatsPodKey(p)
+	}
+	vals, err := sh.rc.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, err
+	}
+	blobs := make(map[string]string, len(pods))
+	var gone []any
+	for i, v := range vals {
+		if b, ok := v.(string); ok {
+			blobs[pods[i]] = b
+		} else {
+			gone = append(gone, pods[i])
+		}
+	}
+	if len(gone) > 0 {
+		_ = sh.rc.SRem(ctx, sessionStatsPodsKey, gone...).Err()
+	}
+	return blobs, nil
+}
+
 // statsReader is one stream's state between ticks: its own pod's ring and,
 // with Redis, a ring per other pod.
 type statsReader struct {
-	stats    *SessionStats
-	key      sessionStatsKey
-	ring     *statsRing
-	redisKey string
-	sources  map[string]*remoteSource // by pod field
+	stats   *SessionStats
+	key     sessionStatsKey
+	ring    *statsRing
+	digest  string
+	sources map[string]*remoteSource // by pod id
 }
 
 // remoteSource is one other pod's snapshots of the key, as one stream read
@@ -248,9 +310,9 @@ type remoteSource struct {
 func (s *SessionStats) newStatsReader(k sessionStatsKey) *statsReader {
 	rd := &statsReader{stats: s, key: k, ring: newStatsRing(sessionStatsWindowSec + 1)}
 	if sh := s.shared; sh != nil {
-		rd.redisKey = sessionStatsRedisKey(k)
+		rd.digest = sessionStatsDigest(k)
 		sh.mu.Lock()
-		sh.watched[rd.redisKey]++
+		sh.watched[rd.digest]++
 		sh.mu.Unlock()
 	}
 	return rd
@@ -263,8 +325,8 @@ func (rd *statsReader) close() {
 	}
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	if sh.watched[rd.redisKey]--; sh.watched[rd.redisKey] <= 0 {
-		delete(sh.watched, rd.redisKey)
+	if sh.watched[rd.digest]--; sh.watched[rd.digest] <= 0 {
+		delete(sh.watched, rd.digest)
 	}
 }
 
@@ -286,7 +348,7 @@ func (rd *statsReader) next() sessionStatsEvent {
 func (rd *statsReader) remote() []sessionStatsEvent {
 	sh := rd.stats.shared
 	sh.mu.Lock()
-	fields, ok := sh.fetched[rd.redisKey], sh.fetched != nil
+	pods, ok := sh.fetched[rd.digest], sh.fetched != nil
 	sh.mu.Unlock()
 	if !ok {
 		// A failed read is a miss of every pod, as a hung one is (a stale
@@ -298,32 +360,26 @@ func (rd *statsReader) remote() []sessionStatsEvent {
 		return nil
 	}
 	var evs []sessionStatsEvent
-	sources := make(map[string]*remoteSource, len(fields))
-	for _, f := range slices.Sorted(maps.Keys(fields)) {
-		if f == sh.self {
-			continue // this pod's: sampled above
-		}
-		var p statsSnapshot
-		if json.Unmarshal([]byte(fields[f]), &p) != nil {
-			continue
-		}
-		src := rd.sources[f]
+	sources := make(map[string]*remoteSource, len(pods))
+	for _, pod := range slices.Sorted(maps.Keys(pods)) {
+		src := rd.sources[pod]
 		if src == nil {
 			src = &remoteSource{ring: newStatsRing(sessionStatsWindowSec + 1)}
 		}
-		sources[f] = src
-		if ev, ok := src.read(p.sample()); ok {
+		sources[pod] = src
+		if ev, ok := src.read(pods[pod].sample()); ok {
 			evs = append(evs, ev)
 		}
 	}
-	// A pod whose field is gone (the key expired) is forgotten.
+	// A pod with no snapshot of the key (its entry is gone, or the pod and
+	// its key) is forgotten.
 	rd.sources = sources
 	return evs
 }
 
 // read takes a pod's latest snapshot; ok is false when it has nothing to
 // say. A pod says something once its snapshot has advanced in this stream's
-// reads: a field a pod left behind when it went never does. A snapshot that
+// reads: one a pod left behind when it went never does. A snapshot that
 // has not advanced adds no sample, and its event says what the last one did
 // but active, which is only what is open: no request has ended since, as far
 // as this stream knows. Not advanced sessionStatsRemoteMisses times in a
@@ -364,7 +420,7 @@ func (src *remoteSource) read(x statsSample) (sessionStatsEvent, bool) {
 // rate is the one of the session's latest request, as near as a pod can
 // tell: no pod knows which one saw it, and a session's requests carry its
 // tier's rate on every pod but across a change of tier. So this pod's while
-// it is active, else the first active other pod's (field order) that has
+// it is active, else the first active other pod's (pod id order) that has
 // one, else this pod's, else the first other pod's. An entry keeps its last
 // rate the 60 s it lives idle: after a downgrade, the stream's idle pod must
 // not say 50M while the pod serving the viewer binds at 5M (web-ui would
