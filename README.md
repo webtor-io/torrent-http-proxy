@@ -204,7 +204,8 @@ data: {"window_sec":5,"bytes_per_sec":655360,"conns":1,"active":true,"rate":"5M"
   long it waits. Always present, `false` included; a proxy without it sends
   no such field. Tabs of one viewer each get their own answer
 - `rate`: the rate claim of the latest content request not on a grace
-  token (the viewer's own rate); absent when none
+  token (the viewer's own rate); absent when none. With Redis, the latest
+  as near as the instances can tell (see "Every instance")
 - `throttled`: the limiter wait of all the session's requests for the
   torrent but grace segments, summed, over the same span of wall time (the
   stream's age while it is younger), clamped to 1. For one request it is
@@ -257,22 +258,35 @@ and a buffering proxy holds them back.
 
 Each instance counts what it delivers in memory. With Redis configured (the
 limiter's, `--redis-host`), once a second it also writes a snapshot of its
-counts for every (session, domain, infohash) with a request open or ended
-in the last 10 s, in one pipeline: a Redis hash
-`session-stats:<sha1 of the three>` per key, a field per instance (a random
-id), expiring 5 s after the last write. In a second pipeline it reads the
-hashes of the keys its open streams watch. Each stream adds the other
-instances' events to its own: `bytes_per_sec` and `conns` add up, `active`
-is any instance's, `rate` is this instance's or else another's, and
-`throttled` is the sum of the instances that have one, clamped to 1 (each
-is its wait over the same window, and the instances share the session's
-bucket), absent when none has. Another instance's traffic shows a second or
-two later than this one's, and from its second snapshot on. An instance
-whose snapshot stops changing for 3 s (it is gone) drops out. While Redis
-fails, streams report their own instance only; a Redis that hangs is
-noticed by the 3 s rule, since the client waits up to its 30 s read timeout
-for a reply. A request on another instance that comes after 10 s of quiet
-there and is over within a second is not seen.
+counts for every (session, domain, infohash) it holds, idle ones included
+(a key is held 60 s after its last request), in one pipeline: a Redis hash
+`session-stats:<sha1 of the three>` per key, with a field per instance (a
+random id). The key expires 5 s after the last write by any instance; the
+field of an instance that is gone may linger while others write the key,
+and is never counted, since it no longer changes. In a second pipeline the
+instance reads the hashes of the keys its open streams watch. Each stream
+adds the other instances' events to its own: `bytes_per_sec` and `conns`
+add up, `active` is any instance's, and `throttled` is the sum of the
+instances that have one, clamped to 1 (each is its wait over the same
+window, and the instances share the session's bucket), absent when none
+has. `rate` is this instance's while it has a request active, else that of
+the first other instance with one active, else this instance's, else
+another's: a key keeps the rate of its last request the 60 s it is held,
+and after a change of plan an idle instance must not outvote the one
+serving the viewer. Another instance's traffic shows a second or two later
+than this one's, and from its second snapshot on. An instance whose
+snapshot stops changing for 3 s (it is gone) drops out, and so does every
+instance after 3 failed reads in a row; either counts again from its second
+snapshot after that, so its speed is never averaged over the gap. While
+Redis fails, streams report their own instance only. A Redis that hangs is
+noticed by the 3 s rule alone: the client waits up to its 30 s read timeout
+for a reply, and only then is the call counted as an error and logged, so
+for that long streams report their own instance with no metric saying so.
+A Redis slow enough to stretch the 1 s write-and-read cycle past about 3 s
+reads like one that hangs: own instance only, possibly flickering between
+that and every instance. The first request of a key on another instance
+(its first there, or the first after 60 s of quiet), over before that
+instance's next snapshot, is not seen.
 
 Why: since rest-api#27 (vault-spread, 2026-12-18) the downloads of a
 torrent Vault holds whole go to a node picked per session while its stream
@@ -282,10 +296,11 @@ pointed at its home node. Without Redis an instance still reports only its
 own traffic, which is right while that holds.
 
 Cost, from 2026-12-18's numbers (3 instances; 771 keys, at most 819 in 7
-days; 331 open streams, at most 377): at most ~800 HSET + PEXPIRE a second
-and one HGETALL per key with a stream open (≤ ~380), in 6 pipelines a
-second for the cluster. At most 2000 keys an instance per publish; the rest
-are left out and counted. Metrics:
+days; 331 open streams, at most 377): ~800 HSET + PEXPIRE a second (every
+key) and one HGETALL per key with a stream open (≤ ~380), in 6 pipelines a
+second for the cluster. At most 2000 keys an instance per publish (~260
+now); the rest are left out and counted, a different set every second, so
+above that no key is reliably shared. Metrics:
 `webtor_http_proxy_session_stats_redis_calls_total{op=publish|read,result=ok|error}`,
 `webtor_http_proxy_session_stats_unpublished_total`; a failed call logs a
 Warn at most once a minute.

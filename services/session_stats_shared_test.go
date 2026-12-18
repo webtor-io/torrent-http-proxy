@@ -2,7 +2,10 @@ package services
 
 import (
 	"flag"
+	"math"
 	"net"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -153,6 +156,15 @@ func TestMergeStatsEvents(t *testing.T) {
 		{"rate: else the first other pod's that has one",
 			sessionStatsEvent{WindowSec: 5}, []sessionStatsEvent{{}, {Rate: "5M"}, {Rate: "10M"}},
 			sessionStatsEvent{WindowSec: 5, Rate: "5M"}},
+		{"rate: an active pod's over this pod's idle one",
+			sessionStatsEvent{WindowSec: 5, Rate: "50M"}, []sessionStatsEvent{{Rate: "10M"}, {Rate: "5M", Active: true}},
+			sessionStatsEvent{WindowSec: 5, Rate: "5M", Active: true}},
+		{"rate: this pod's while it is active",
+			sessionStatsEvent{WindowSec: 5, Rate: "50M", Active: true}, []sessionStatsEvent{{Rate: "5M", Active: true}},
+			sessionStatsEvent{WindowSec: 5, Rate: "50M", Active: true}},
+		{"rate: the first active other pod's that has one",
+			sessionStatsEvent{WindowSec: 5}, []sessionStatsEvent{{Active: true}, {Rate: "5M"}, {Rate: "10M", Active: true}, {Rate: "20M", Active: true}},
+			sessionStatsEvent{WindowSec: 5, Rate: "10M", Active: true}},
 		{"throttled absent everywhere: absent",
 			sessionStatsEvent{WindowSec: 5}, []sessionStatsEvent{{}, {}},
 			sessionStatsEvent{WindowSec: 5}},
@@ -275,9 +287,33 @@ func TestSharedStatsPodBackAfterQuiet(t *testing.T) {
 	}
 	for i := 0; i < 3; i++ {
 		e.bytes.Add(1000)
-		if ev := p.tick(); ev.BytesPerSec != 0 && ev.BytesPerSec != 1000 {
-			t.Errorf("event %d after A came back %+v, want nothing yet or 1000 B/s", i, ev)
+		ev := p.tick()
+		// The first snapshot back starts the ring; from the second on A counts.
+		if i == 0 && ev.BytesPerSec != 0 || i > 0 && (ev.BytesPerSec != 1000 || ev.Conns != 1) {
+			t.Errorf("event %d after A came back %+v, want nothing yet, then 1000 B/s and conns 1", i, ev)
 		}
+	}
+}
+
+// A's entry stays published while idle, so B's stream keeps a baseline of
+// it: the first request on A after a pause, over between two publishes, is
+// seen. With live entries only published, A's field went stale 10 s after
+// its last request, and this one was the first sample of a fresh ring.
+func TestSharedStatsFirstRequestAfterQuietSeen(t *testing.T) {
+	k := statsKey("s1", harnessHash)
+	p := newTwoPods(t, k)
+	p.a.release(p.a.acquire(k, "", false), false)
+	p.a.publish()
+	p.b.fetch()
+	p.rd.next()
+	for i := 0; i < 20; i++ {
+		p.tick()
+	}
+	e := p.a.acquire(k, "", false)
+	e.bytes.Add(5000)
+	p.a.release(e, false)
+	if ev := p.tick(); !ev.Active || ev.BytesPerSec != 1000 {
+		t.Errorf("event after a request on A that followed 20 s of quiet %+v, want active, 1000 B/s", ev)
 	}
 }
 
@@ -369,6 +405,43 @@ func TestSharedStatsRedisDown(t *testing.T) {
 	}
 }
 
+// B's reads fail for longer than the misses while A goes on publishing:
+// each failed read is a miss of A, so A's ring starts afresh when reads come
+// back, as after a hang or a quiet, and A's speed is never averaged over the
+// outage. Kept, the ring read A's step to 10000 B/s as 1750, 2545, ...
+func TestSharedStatsReadOutageRestartsRings(t *testing.T) {
+	k := statsKey("s1", harnessHash)
+	p := newTwoPods(t, k)
+	e := p.a.acquire(k, "", false)
+	p.a.publish()
+	p.b.fetch()
+	p.rd.next()
+	e.bytes.Add(1000)
+	if ev := p.tick(); ev.BytesPerSec != 1000 {
+		t.Fatalf("event %+v, want A's 1000 B/s", ev)
+	}
+	down := miniredis.RunT(t)
+	down.SetError("LOADING down")
+	dead := redis.NewClient(&redis.Options{Addr: down.Addr(), MaxRetries: -1})
+	t.Cleanup(func() { _ = dead.Close() })
+	good := p.b.shared.rc
+	p.b.shared.rc = dead
+	for i := 0; i < 2*sessionStatsWindowSec; i++ {
+		e.bytes.Add(1000)
+		if ev := p.tick(); ev.BytesPerSec != 0 || ev.Conns != 0 {
+			t.Fatalf("event %d with B's reads failing %+v, want B's own: nothing", i, ev)
+		}
+	}
+	p.b.shared.rc = good
+	for i := 0; i < 3; i++ {
+		e.bytes.Add(10000)
+		ev := p.tick()
+		if i == 0 && ev.BytesPerSec != 0 || i > 0 && ev.BytesPerSec != 10000 {
+			t.Errorf("event %d after reads came back %+v, want nothing yet, then A's 10000 B/s", i, ev)
+		}
+	}
+}
+
 // blackhole is a Redis that accepts connections and never answers; accepted
 // counts them.
 func blackhole(t *testing.T) (addr string, accepted func() int) {
@@ -456,22 +529,20 @@ func TestSharedStatsRedisHangs(t *testing.T) {
 	}
 }
 
-// Only entries a reader can still see something of are published: with a
-// request open, or ended within sessionStatsPublishFor. At most maxPublish,
-// the rest counted.
+// Every entry is published, an idle one too, so that a stream keeps a
+// baseline of it (TestSharedStatsFirstRequestAfterQuietSeen). At most
+// maxPublish, the rest counted.
 func TestSharedStatsPublishes(t *testing.T) {
 	mr := miniredis.RunT(t)
 	s, clk := sharedPod(t, mr.Addr(), "pod-a")
-	open, recent, idle := statsKey("open", harnessHash), statsKey("recent", harnessHash), statsKey("idle", harnessHash)
+	open, idle := statsKey("open", harnessHash), statsKey("idle", harnessHash)
 	s.release(s.acquire(idle, "", false), false)
-	clk.Advance(sessionStatsPublishFor - 5*time.Second)
-	s.release(s.acquire(recent, "", false), false)
-	clk.Advance(5*time.Second + time.Millisecond)
+	clk.Advance(sessionStatsIdleTTL)
 	s.acquire(open, "", false)
 	s.publish()
-	for k, want := range map[sessionStatsKey]bool{open: true, recent: true, idle: false} {
-		if got := mr.Exists(sessionStatsRedisKey(k)); got != want {
-			t.Errorf("%s published %v, want %v", k.sessionID, got, want)
+	for _, k := range []sessionStatsKey{open, idle} {
+		if !mr.Exists(sessionStatsRedisKey(k)) {
+			t.Errorf("%s not published", k.sessionID)
 		}
 	}
 	mr.FlushAll()
@@ -483,6 +554,30 @@ func TestSharedStatsPublishes(t *testing.T) {
 	}
 	if got := counterValue(t, promSessionStatsUnpublished) - left; got != 1 {
 		t.Errorf("unpublished grew by %v, want 1", got)
+	}
+}
+
+// publish holds s.mu, which every counted response takes in open, over at
+// most maxPublish entries: a map at its cap is not copied once a second.
+func TestSharedStatsPublishCopiesAtMostTheCap(t *testing.T) {
+	mr := miniredis.RunT(t)
+	s, _ := sharedPod(t, mr.Addr(), "pod-a")
+	const entries = 20000
+	for i := 0; i < entries; i++ {
+		s.acquire(statsKey(strconv.Itoa(i), harnessHash), "", false)
+	}
+	s.shared.maxPublish = 10
+	alloc := uint64(math.MaxUint64)
+	var before, after runtime.MemStats
+	for i := 0; i < 3; i++ {
+		runtime.ReadMemStats(&before)
+		s.publish()
+		runtime.ReadMemStats(&after)
+		alloc = min(alloc, after.TotalAlloc-before.TotalAlloc)
+	}
+	// A copy of the map is ~56 B an entry: ~1.1 MB here.
+	if alloc > 256<<10 {
+		t.Errorf("publish of %d of %d entries allocated %d B, want the cap's worth, not the map's", s.shared.maxPublish, entries, alloc)
 	}
 }
 
@@ -576,5 +671,19 @@ func TestNewWebSharesSessionStats(t *testing.T) {
 	eventually(t, "the entry to be published", func() bool {
 		fields, _ := mr.HKeys(sessionStatsRedisKey(k))
 		return len(fields) == 1 && fields[0] == web.stats.shared.self
+	})
+	// And it reads the keys its streams watch: another pod's field reaches
+	// a stream's next tick.
+	a, _ := sharedPod(t, mr.Addr(), "pod-a")
+	ka := statsKey("s2", harnessHash)
+	a.acquire(ka, "5M", false)
+	a.publish()
+	rd := web.stats.newStatsReader(ka)
+	defer rd.close()
+	eventually(t, "another pod's field to be read", func() bool {
+		sh := web.stats.shared
+		sh.mu.Lock()
+		defer sh.mu.Unlock()
+		return sh.fetched[sessionStatsRedisKey(ka)]["pod-a"] != ""
 	})
 }

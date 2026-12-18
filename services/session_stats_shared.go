@@ -19,8 +19,8 @@ import (
 
 // Session stats shared by every pod through Redis, the way the limiter's
 // balance is (hybrid_bucket.go). Once a second each pod writes, in one
-// pipeline, a snapshot of its entries that a reader can still see something
-// of: one Redis hash per key, a field per pod. Then, in a second pipeline, it
+// pipeline, a snapshot of each of its entries, idle ones too: one Redis hash
+// per key, a field per pod. Then, in a second pipeline, it
 // reads the hashes of the keys its open streams watch. Each stream takes its
 // key's fields from that read on its own tick, keeps a ring per other pod,
 // takes each one's event as it takes its own pod's, and adds them up
@@ -28,20 +28,15 @@ import (
 // release, Write) calls Redis.
 //
 // Cost (2026-12-18, 3 pods): 771 entries (max 819 in 7 days) and 331 open
-// streams (max 377). At most ~800 HSET+PEXPIRE a second (only live entries
-// are published) and at most one HGETALL per watched key, ≤ ~380: 6
-// pipelines a second for the cluster.
+// streams (max 377). ~800 HSET+PEXPIRE a second (every entry) and at most
+// one HGETALL per watched key, ≤ ~380: 6 pipelines a second for the cluster.
 
 const (
 	sessionStatsSharedPrefix = "session-stats:"
 	// A key outlives the last publish of it by this much.
 	sessionStatsSharedTTL = 5 * time.Second
-	// An entry is published while a request is open and this long after the
-	// last one ended: a window, so a reader sees its bytes leave the window
-	// as it sees its own pod's, and a window more for a reader behind.
-	sessionStatsPublishFor = 2 * sessionStatsWindowSec * time.Second
 	// Entries one publish writes at most; more are left out and counted.
-	// ~260 a pod live, 50000 the map's cap.
+	// ~260 a pod, 50000 the map's cap.
 	sessionStatsPublishMax = 2000
 	// The context deadline of a publish or a fetch. It bounds the pool wait,
 	// the dial and the retries, not the wait for a reply: thp's client leaves
@@ -154,33 +149,39 @@ func (s *SessionStats) syncer(tick <-chan time.Time, stopTick func()) {
 	}
 }
 
-// publish writes, in one pipeline, a snapshot of every entry with a request
-// open or ended in the last sessionStatsPublishFor, up to maxPublish.
+// publish writes, in one pipeline, a snapshot of every entry, up to
+// maxPublish. Idle ones too (an entry lives sessionStatsIdleTTL after its
+// last request): a stream then has a baseline of another pod's quiet entry,
+// and sees the first request there after a pause however short.
 func (s *SessionStats) publish() {
+	// s.mu is taken by every counted response (open): it is held over the
+	// entries copied, at most maxPublish, not over a map at its cap.
+	//
+	// ponytail: above the cap the map's order picks the entries, another set
+	// every tick, so no key is reliably shared (a reader needs its snapshots
+	// in a row); publish the oldest (lowest id) if the cap is ever reached,
+	// at the price of the whole map walked under s.mu.
 	s.mu.Lock()
-	keys := make([]sessionStatsKey, 0, len(s.entries))
-	entries := make([]*sessionStatsEntry, 0, len(s.entries))
+	n := min(len(s.entries), s.shared.maxPublish)
+	left := len(s.entries) - n
+	keys := make([]sessionStatsKey, 0, n)
+	entries := make([]*sessionStatsEntry, 0, n)
 	for k, e := range s.entries {
+		if len(entries) == n {
+			break
+		}
 		keys = append(keys, k)
 		entries = append(entries, e)
 	}
 	s.mu.Unlock()
+	promSessionStatsUnpublished.Add(float64(left))
+	if n == 0 {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), sessionStatsRedisTimeout)
 	defer cancel()
 	pipe := s.shared.rc.Pipeline()
-	now, n, left := s.now(), 0, 0
 	for i, e := range entries {
-		// conns first: release stores lastActive before conns falls.
-		if e.conns.Load() == 0 && time.Duration(now-e.lastActive.Load()) > sessionStatsPublishFor {
-			continue
-		}
-		if n == s.shared.maxPublish {
-			// ponytail: the map's order picks who is left out, another set
-			// every tick; a fair rotation if the cap is ever reached.
-			left++
-			continue
-		}
-		n++
 		x := s.sampleEntry(e)
 		b, _ := json.Marshal(statsSnapshot{
 			Inc: e.id, At: x.at, Bytes: x.bytes, Wait: x.wait, LimitedOpen: x.limitedOpen,
@@ -189,10 +190,6 @@ func (s *SessionStats) publish() {
 		key := sessionStatsRedisKey(keys[i])
 		pipe.HSet(ctx, key, s.shared.self, b)
 		pipe.PExpire(ctx, key, sessionStatsSharedTTL)
-	}
-	promSessionStatsUnpublished.Add(float64(left))
-	if n == 0 {
-		return
 	}
 	_, err := pipe.Exec(ctx)
 	s.shared.result("publish", err)
@@ -292,6 +289,12 @@ func (rd *statsReader) remote() []sessionStatsEvent {
 	fields, ok := sh.fetched[rd.redisKey], sh.fetched != nil
 	sh.mu.Unlock()
 	if !ok {
+		// A failed read is a miss of every pod, as a hung one is (a stale
+		// fetch): past sessionStatsRemoteMisses a pod's ring starts afresh,
+		// and its speed is never averaged over the outage.
+		for _, src := range rd.sources {
+			src.misses++
+		}
 		return nil
 	}
 	var evs []sessionStatsEvent
@@ -327,9 +330,10 @@ func (rd *statsReader) remote() []sessionStatsEvent {
 // row, the pod reads as nothing; when it advances again its ring starts
 // afresh.
 //
-// ponytail: so a request on another pod that is the first there after a
-// quiet sessionStatsPublishFor, and over within a second, is not seen; the
-// snapshot would need the entry's birth to place it.
+// ponytail: so the first request of a new entry on another pod (the key's
+// first there, or the first after sessionStatsIdleTTL of quiet), over before
+// that pod's next publish, is not seen; the snapshot would need the entry's
+// birth to place it.
 func (src *remoteSource) read(x statsSample) (sessionStatsEvent, bool) {
 	r := src.ring
 	if n := len(r.samples); n > 0 && x.inc == r.samples[n-1].inc && x.at <= r.samples[n-1].at {
@@ -355,10 +359,16 @@ func (src *remoteSource) read(x statsSample) (sessionStatsEvent, bool) {
 
 // mergeStatsEvents adds other pods' events of a key to this pod's: the bytes
 // and the open requests of the session on every pod are the viewer's, so
-// bytes_per_sec and conns add up, and active is any pod's. rate is this
-// pod's, else the first other pod's that has one, in field order: no pod
-// knows which one saw the session's latest request, and a session's requests
-// carry its tier's rate on every pod but across a change of tier.
+// bytes_per_sec and conns add up, and active is any pod's.
+//
+// rate is the one of the session's latest request, as near as a pod can
+// tell: no pod knows which one saw it, and a session's requests carry its
+// tier's rate on every pod but across a change of tier. So this pod's while
+// it is active, else the first active other pod's (field order) that has
+// one, else this pod's, else the first other pod's. An entry keeps its last
+// rate the 60 s it lives idle: after a downgrade, the stream's idle pod must
+// not say 50M while the pod serving the viewer binds at 5M (web-ui would
+// read the use of the plan as a tenth and show no "limited by your plan").
 //
 // throttled is absent when it is on every pod (no limited request open in
 // the window anywhere), else the sum of those present, clamped to 1. It is
@@ -376,12 +386,13 @@ func mergeStatsEvents(ev sessionStatsEvent, others []sessionStatsEvent) sessionS
 	if throttled {
 		th = *ev.Throttled
 	}
+	activeRate := ev.Active && ev.Rate != ""
 	for _, o := range others {
 		ev.BytesPerSec += o.BytesPerSec
 		ev.Conns += o.Conns
 		ev.Active = ev.Active || o.Active
-		if ev.Rate == "" {
-			ev.Rate = o.Rate
+		if o.Rate != "" && (ev.Rate == "" || !activeRate && o.Active) {
+			ev.Rate, activeRate = o.Rate, o.Active
 		}
 		if o.Throttled != nil {
 			throttled = true
