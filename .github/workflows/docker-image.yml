@@ -2,6 +2,7 @@ name: Docker Image CI
 
 on:
   workflow_dispatch:
+  pull_request:
   push:
     branches:
       - 'master'
@@ -9,7 +10,25 @@ on:
       - 'v*'
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # The rate limiter's scripts also run against a real Dragonfly, set up like production's.
+      - run: docker run -d -p 16399:6379 docker.dragonflydb.io/dragonflydb/dragonfly:v1.26.0 --cache_mode=true
+      - run: go test -race -count=1 ./...
+        env:
+          THP_TEST_DRAGONFLY: localhost:16399
+
   docker:
+    needs: test
+    if: github.event_name != 'pull_request'
     uses: webtor-io/.github/.github/workflows/docker-multiarch.yml@main
     permissions:
       contents: read
