@@ -151,9 +151,9 @@ func (s *Claims) Get(tokenString string, apiKey string) (jwt.MapClaims, error) {
 	}
 
 	// encoding/base64 skips CR and LF, so the jwt library takes a valid
-	// token with a line break in its signature. The token then goes
-	// upstream as X-Token, which Go's client refuses to send: a 502 and an
-	// error line for a request that should be a 403. dgrijalva/jwt-go
+	// token with a line break in its signature. It would go upstream as
+	// X-Token with the break escaped (headerEscaper), not the token that was
+	// verified here, for a request that should be a 403. dgrijalva/jwt-go
 	// refused most such tokens only by accident of its padding arithmetic.
 	if strings.ContainsAny(tokenString, "\r\n") {
 		return nil, errors.New("token contains a line break")

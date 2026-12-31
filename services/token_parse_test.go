@@ -182,8 +182,8 @@ func parseCases(t *testing.T, secret string) []parseCase {
 		{name: "bearer prefix", token: "Bearer " + goodTok},
 		{name: "padded segments", token: padded},
 		// The signature still verifies (base64 skips CR and LF), and the
-		// token would go upstream in a header Go refuses to send: a 502
-		// where a 403 belongs. Four breaks after the signature got past
+		// token would go upstream as another one, the break escaped, where a
+		// 403 belongs. Four breaks after the signature got past
 		// the old library too; fewer did not.
 		{name: "line break after the signature", token: goodTok + "\n"},
 		{name: "CRLF after the signature", token: goodTok + "\r\n"},

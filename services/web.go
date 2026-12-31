@@ -297,6 +297,24 @@ func escapePathSegments(p string) string {
 	return strings.Join(segs, "/")
 }
 
+// headerEscaper percent-encodes the bytes net/http sends no header with: the
+// control ones but a tab. A torrent's file may have one in its name, and every
+// request for it was a 502: an archive holding the file was cut there each time
+// (2026-12-31, a DEL in five names, 1,700 requests in 7 hours). Only these
+// bytes, not the "%" either, so every value sent before goes out unchanged. A
+// service that looks the escaped path up finds no such file (vault-mod then
+// redirects to the source), unless the torrent has one literally named so: the
+// two then share a cache key too.
+var headerEscaper = func() *strings.Replacer {
+	var pairs []string
+	for c := 0; c <= 0x7f; c++ {
+		if (c < ' ' && c != '\t') || c == 0x7f {
+			pairs = append(pairs, string(rune(c)), fmt.Sprintf("%%%02X", c))
+		}
+	}
+	return strings.NewReplacer(pairs...)
+}()
+
 // throttleRatio is the share of total that was spent blocked in the limiter,
 // clamped to [0, 1].
 func throttleRatio(waited, total time.Duration) float64 {
@@ -737,6 +755,12 @@ func (s *Web) proxyHTTP(w http.ResponseWriter, r *http.Request, src *Source, log
 	}
 
 	for k, v := range headers {
+		// torrent-archiver packs the directory X-Origin-Path names: an escaped
+		// one names none, and the archive would come out empty with a 200.
+		// Sent as it is, the request fails.
+		if src.GetEdgeType() != "arch" {
+			v = headerEscaper.Replace(v)
+		}
 		r.Header.Set(k, v)
 	}
 
